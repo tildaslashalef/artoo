@@ -173,6 +173,7 @@ working).
 artoo status
 artoo host show; artoo host health [zfs services …]   # SPEC §11
 artoo host top [-i 5] [-l 30]   # what keeps the host busy: CPU, temperatures, processes by guest
+artoo host top --since 1h       # the same for the last hour, from the watchdog: guests' peaks and their journal at the peak
 artoo storage ls; artoo storage show local-zfs
 artoo task ls [--failed|--running] [-l N]; artoo task show|log|wait TASK
 artoo vm ls [--all] [-s running] [--name 'web-*']; artoo vm show VM; artoo vm config VM
@@ -722,7 +723,7 @@ Each credential is entered by the operator with `artoo auth set NAME`
 | Exit 2, "invalid --filter" | Filter grammar: single quotes for strings, see `-h` |
 | Exit 5, "service … points at" / "public host … reaches" | Remove the dependent layer first (§13) |
 | Exit 7 after a write | Outcome unknown: check with a fresh read before anything else |
-| The host's fans are loud, or its load is high | `artoo host top` while it happens: a guest's kvm row names the guest (then `vm ssh GUEST` and `top`); host rows (`z_*` ZFS workers, `vzdump`, `ksmd`) and running tasks name host work. Grafana's Guests row shows which guest was busy earlier |
+| The host's fans are loud, or its load is high | `artoo host top` while it happens: a guest's kvm row names the guest (then `vm ssh GUEST` and `top`); host rows (`z_*` ZFS workers, `vzdump`, `ksmd`) and running tasks name host work. A burst that is already over: `artoo host top --since 10m` names the guest that peaked and the systemd units in its journal at that moment (needs the watchdog). When neither shows load, the fans may be following the CPU's control temperature (`Tctl` in `host top`), which jumps with short boosts: the board's fan curve settings decide how quickly the fans react |
 | `svc add` ends with HTTP 502 | The app on the guest is not listening (yet) on that port |
 | A service name answers "no such service" (404) | No route file on the edge: `svc ls`, then `svc add` |
 | A public name gives Cloudflare error 1033 or 530 | cloudflared not connected: `edge status`, `cf tunnel ls` |

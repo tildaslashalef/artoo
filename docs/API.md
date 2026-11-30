@@ -214,6 +214,14 @@ Under `/proxy/network/v2/api/site/default/`:
   `PVE::QMPClient` writes the request built by `to_json` as a character
   string, so it arrives short and the agent waits for the rest. artoo
   refuses such a request before sending it (SPEC §7).
+- **Metric export** (InfluxDB over HTTP into VictoriaMetrics, pve-manager
+  9.2.27, seen live 2026-11-30): one point per pvestatd cycle (10 s).
+  Guest series (`object="qemu"`) carry `host` (the VM name), `vmid` and
+  `nodename`; node series (`object="nodes"`) carry `host` (the node).
+  `system_cpu` is the guest's share of its vCPUs (`system_cpus`);
+  `cpustat_cpu` and `cpustat_wait` are shares of the node's threads
+  (`cpustat_cpus`), while `cpustat_iowait` and the other per-mode
+  `cpustat_*` series are counters (SPEC §9.9, §11).
 - **Tasks:** `stopped` with `OK` or `WARNINGS: n` is success. The
   `errors=1` filter also returns tasks with warnings.
 - **Listing:** `/cluster/resources` is refreshed by pvestatd: a VM created
