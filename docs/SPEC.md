@@ -392,7 +392,7 @@ with its default:
 | `pve.token_id` | `artoo@pve!cli` | API token ID (§7) |
 | `pve.ca_bundle` | `~/.artoo/tls/rootCA.pem` | CA bundle (PEM) for TLS verification |
 | `pve.timeout_seconds` | `15` | per-request deadline |
-| `pve.ssh_host` | `192.168.1.10` | Proxmox address for root SSH |
+| `pve.ssh_host` | `192.168.1.10` | Proxmox address for root SSH (vendor snippet, host top) |
 | `pve.ssh_identity` | `~/.ssh/id_ed25519` | SSH private key for root on Proxmox |
 | `unifi.endpoint` | `https://unifi.home.arpa/proxy/network/integration` | Integration API base URL |
 | `unifi.site` | `default` | site (internal reference) |
@@ -2610,7 +2610,7 @@ instead, from the watchdog's history (below).
   idle), then the table PROCESS, GUEST, CPU, PROCS (PROCS drops first on
   a narrow terminal), or "No process used CPU during the sample." JSON
   carries the same view in raw units: `node`, `cpus` (host threads),
-  `cpu`, `iowait` (fractions), `load` (3, nullable);
+  `cpu`, `iowait` (fractions), `load` (3, each null when missing, negative or not finite);
   `temperatures[]` `sensor`, `chip`, `hwmon`, `label`, `celsius`, `max`,
   `crit`, `level` (`ok|warning|critical`); `fans[]` `sensor`, `chip`,
   `hwmon`, `label`, `rpm`; `tasks[]` `handle`, `upid`, `user`, `start`;
@@ -2628,26 +2628,40 @@ instead, from the watchdog's history (below).
     processes are not recorded; the Sensors section says so.
   - **Fallback: Proxmox's RRD.** When the watchdog cannot answer (no VM
     tagged `role-watch`, several, one not running or whose agent does
-    not answer, a failed query, an unreadable answer, or no node series
-    in the window), the figures come from Proxmox's own round-robin
+    not answer, a failed query, an unreadable answer, no node series in
+    the window, or a first node sample more than 2 minutes after the
+    window's start, which would hide what came before), the figures come from Proxmox's own round-robin
     history instead (`/nodes/<node>/rrddata` and
     `/nodes/<node>/qemu/<vmid>/rrddata`, `timeframe` `hour` up to 1h,
     `day` up to 1d, `week` beyond; `cf=MAX` for peaks and the load,
     `cf=AVERAGE` for averages, iowait and BUSY): the node, and every
-    running guest that is not a template. This is no error: the Source
+    guest that is not a template, running or not (one may have stopped
+    after its burst). This is no error: the Source
     line names the RRD, its point spacing and the reason (warning
     role), JSON `source: "proxmox_rrd"` and `fallback`. With the
     watchdog answering, a running guest with no series in the export is
     read from the RRD the same way (the Source line counts them, JSON
-    `guests[].source`). An RRD point is the average (or maximum) of its
+    `guests[].source`). A guest whose RRD Proxmox refuses (one made
+    seconds ago has none yet) is left out and named on a warning line,
+    "Not read: <guest> (<vmid>): Proxmox gave no RRD" (JSON `unread`);
+    the rest stand. An RRD point is the average (or maximum) of its
     step, stamped with the step's end: one minute for an hour or a day,
     30 minutes for a week, so a burst shorter than the step shows
     smaller; points whose step ends after `from` and by `to` plus one
     step count. The peak is the largest MAX share and its stamp; the
     average the mean of the AVERAGE shares; BUSY the AVERAGE steps above
-    half the guest's vCPUs times the step; vCPUs are `maxcpu`. Points
-    without a time or a CPU share are dropped. The journal is still read
-    when the watchdog's agent answers.
+    half the guest's vCPUs times the step; vCPUs are `maxcpu` (without
+    it the guest counts as 1 vCPU, JSON `vcpus: null`). Points without a
+    whole time or a finite, non-negative CPU share are dropped, as are
+    non-finite iowait, load and `maxcpu` values, and a guest whose
+    figures are not finite; the step is the smallest positive gap
+    between points, or the timeframe's own (1m, 30m) with fewer than two
+    points, counted at most a day past `to`. The journal is still read
+    when the watchdog's agent answers, for RRD guests only at a
+    one-minute step (a 30-minute stamp does not say which minute to
+    read: the column reads `--`); without the agent the column reads
+    `--` (JSON `logs: null`), and a `no-watch` guest still `not
+    watched`.
   - **One MetricsQL query** (`/api/v1/query` at the window's end, every
     figure a series tagged `stat`, joined by `union`): for the node
     (`object="nodes"`, `host=<node>`) the thread count
@@ -2655,18 +2669,16 @@ instead, from the watchdog's history (below).
     `cpustat_cpu`, the average of `cpustat_wait` (iowait) and the peak
     of `cpustat_avg1`; for each guest (`object="qemu"`,
     `nodename=<node>`) the peak, its time (`tmax_over_time`) and the
-    average of `system_cpu`, the share of samples above half its vCPUs
-    (`share_gt_over_time(…, 0.5)`), the span its samples cover, and its
-    vCPUs (`system_cpus`).
+    average of `system_cpu`, the number of samples above half its vCPUs
+    (`count_gt_over_time(…, 0.5)`), and its vCPUs (`system_cpus`); and
+    the time of the node's first sample (`tfirst_over_time`).
     Proxmox records one point per pvestatd cycle, so a shorter burst
     shows averaged into its point.
   - **Arithmetic:** a guest's figures are Proxmox's share of its vCPUs
     times their number: busy threads, as the live table (a 2-vCPU guest
-    fully busy peaks at 200%). BUSY is the share above half its vCPUs
-    times the span its samples cover (`tlast_over_time −
-    tfirst_over_time`, at most the window), so a guest made, or a
-    watchdog started, during the window is not credited with the rest;
-    AVERAGE is likewise over the samples present. A peak time more than
+    fully busy peaks at 200%). BUSY is its samples above half its vCPUs
+    times the 10 s cycle, at most the window, so a gap in the export
+    counts as nothing; AVERAGE is over the samples present. A peak time more than
     10 minutes outside the window, or any non-finite or out-of-range
     figure, is dropped (shown `--`, JSON `null`), never trusted. A
     guest is one VMID with one name (a renamed guest
@@ -2698,8 +2710,9 @@ instead, from the watchdog's history (below).
     before the window to its end (`since`, `until`: Proxmox filters on
     the start time), at most 500, newest first; of those, the ones that
     overlap the window (a task without a start time is skipped; one
-    still running lasts until now). When 500 were read, a warning line
-    says older ones may be missing (JSON `tasks_capped`). The text lists
+    still running lasts until now). When 500 were read and the oldest
+    of them started after the window's start, a warning line says older
+    ones may be missing (JSON `tasks_capped`). The text lists
     those that ran a minute or longer, longest first, at most 5, each as `user, status
     (or running), duration` (a failed one marked failure, one with
     warnings warning), and counts the rest on one line: "N under a
@@ -2711,16 +2724,21 @@ instead, from the watchdog's history (below).
     role-watch", "several VMs carry role-watch (<a>, <b>)", "the
     watchdog <name> is <status>", "the guest agent of the watchdog
     <name> does not answer", "reading Proxmox's metrics on <name>
-    failed: <first line of its error>", "VictoriaMetrics on <name> sent
-    an unexpected answer", "<name> holds no Proxmox metrics for <node>
-    in the window ('artoo watch status' checks the metric server)". A
+    failed: <first line of its error>" ("curl exited <code>" when it
+    printed nothing; the agent's own error, such as a timeout, when the
+    exec itself failed), "VictoriaMetrics on <name> sent an unexpected
+    answer", "<name> holds no Proxmox metrics for <node> in the window
+    ('artoo watch status' checks the metric server)", "<name> has
+    Proxmox metrics for <node> only since <time>". A
     failed Proxmox API read (the VM list, tasks, the RRD) keeps the usual
     exit 3/4.
   - **Output:** Host (Window `last 1h, 16:18:32 to 17:18:32`; Source
     "Proxmox's metric export on <watchdog>", with "; N guests not in it,
-    from Proxmox's RRD" when some were, or "Proxmox's RRD, one point per
-    1m: <reason>"; CPU peak of the threads at its time, average and
-    iowait; the 1-minute load's peak), Sensors (temperatures not recorded), Tasks, then the table
+    from Proxmox's RRD" when N of the guests shown came from it, or
+    "Proxmox's RRD, one point per 1m: <reason>"; Not read, when a
+    guest's RRD was refused; CPU peak of the threads at its time,
+    average and iowait; the 1-minute load's peak), Sensors
+    (temperatures not recorded), Tasks, then the table
     GUEST, PEAK, AT, AVERAGE, BUSY, JOURNAL AT THE PEAK (on a narrow
     terminal AVERAGE drops first, then BUSY; BUSY reads `--` for none),
     or "No guest used CPU in the window." Times are
@@ -2732,7 +2750,7 @@ instead, from the watchdog's history (below).
     `cpus`, `cpu` (`peak`, `peak_at`, `average`: fractions of the host's
     threads), `iowait`, `load_peak`, `tasks[]` (`handle`, `upid`,
     `user`, `start`, `end`, `status`: null while running),
-    `tasks_capped`, `guests[]`
+    `tasks_capped`, `unread` (`"<guest> (<vmid>)"` each), `guests[]`
     (`vmid`, `guest`, `vcpus`, `peak`, `peak_at`, `average` in busy
     threads, `busy_seconds`, `source`, `watched`, `logs`: `[{unit,
     lines}]` or null). `meta`

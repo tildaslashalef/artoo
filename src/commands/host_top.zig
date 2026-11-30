@@ -30,6 +30,11 @@ const default_interval = 2;
 /// History lists tasks that ran this long or longer, at most `shown_tasks`.
 const long_task = 60;
 const shown_tasks = 5;
+/// Journal lookups need a peak known to the minute.
+const journal_step = 60;
+/// The export may start this late in the window before it counts as not
+/// covering it.
+const coverage_slack = 120;
 /// History reads tasks that started up to `task_lead` seconds before the
 /// window (a long backup begun earlier still overlaps it), at most
 /// `task_limit` of them.
@@ -77,7 +82,8 @@ pub const top = struct {
         \\own processes are not recorded: only a live run shows them.
         \\
         \\Without a watchdog that answers (none, stopped, its agent silent,
-        \\no metrics for the window), it reads Proxmox's own history instead:
+        \\metrics for none or only part of the window), it reads Proxmox's
+        \\own history of the node and every guest, stopped ones too:
         \\one point per minute up to a day, per 30 minutes beyond, so a short
         \\burst shows smaller. The Source line says which was read and why; a
         \\running guest missing from the export is read the same way. A guest
@@ -86,7 +92,7 @@ pub const top = struct {
     pub const flags = [_]cli.Flag{
         .{ .long = "limit", .short = 'l', .kind = .int, .metavar = "N", .default = "15", .help = "Rows of processes (of guests with --since), 1-100" },
         .{ .long = "interval", .short = 'i', .kind = .int, .metavar = "SECONDS", .default = "2", .help = "Sample length, 1-10 seconds (not with --since)" },
-        .{ .long = "since", .kind = .string, .metavar = "DURATION", .help = "Look back over the last 10m, 1h, 2d (1m-7d) from the watchdog's history" },
+        .{ .long = "since", .kind = .string, .metavar = "DURATION", .help = "Look back over the last 10m, 1h, 2d (1m-7d) from the watchdog's or Proxmox's history" },
     };
     pub const examples = [_][]const u8{ "artoo host top", "artoo host top -i 5 -l 30", "artoo host top --since 1h", "artoo host top -o json" };
 
@@ -392,6 +398,8 @@ const PastView = struct {
     /// True when `task_limit` tasks were read: older ones in the window
     /// may be missing.
     tasks_capped: bool,
+    /// Guests whose RRD could not be read (left out of the table).
+    unread: []const []const u8,
     guests: []const PastGuest,
 };
 
@@ -417,6 +425,7 @@ fn runHistory(ctx: *Context, limit: usize, seconds: u64) !void {
     }
 
     var found: std.ArrayList(Found) = .empty;
+    var unread: std.ArrayList([]const u8) = .empty;
     var host: history.Host = .{};
     var step: ?u64 = null;
     const tf = rrd.Timeframe.of(seconds);
@@ -427,7 +436,7 @@ fn runHistory(ctx: *Context, limit: usize, seconds: u64) !void {
         for (all) |v| {
             if (v.template or !v.running()) continue;
             if (std.mem.findScalar(u32, got.seen, v.vmid) != null) continue;
-            const s = try guestRrd(&c, v, tf, from, to);
+            const s = try guestRrdOrNote(ctx, &c, v, tf, from, to, &unread) orelse continue;
             step = step orelse s.step;
             if (s.g) |g| try found.append(a, .{ .g = g, .source = .proxmox_rrd });
         }
@@ -435,12 +444,13 @@ fn runHistory(ctx: *Context, limit: usize, seconds: u64) !void {
         ctx.busy("reading the last {f} from Proxmox's RRD", .{ui.values.duration(seconds)});
         const node_max = try rrd.read(&c, null, tf, .MAX);
         const node_avg = try rrd.read(&c, null, tf, .AVERAGE);
-        const s = rrd.summarize(node_max, node_avg, from, to, 1);
+        const s = rrd.summarize(node_max, node_avg, from, to, 1, tf.nominal());
         step = s.step;
         host = .{ .cpus = s.maxcpu, .peak = s.peak, .peak_at = s.peak_at, .average = s.average, .iowait = s.iowait, .load_peak = s.load_peak };
+        // Stopped guests too: one may have stopped after its burst.
         for (all) |v| {
-            if (v.template or !v.running()) continue;
-            const gs = try guestRrd(&c, v, tf, from, to);
+            if (v.template) continue;
+            const gs = try guestRrdOrNote(ctx, &c, v, tf, from, to, &unread) orelse continue;
             if (gs.g) |g| try found.append(a, .{ .g = g, .source = .proxmox_rrd });
         }
     }
@@ -452,17 +462,26 @@ fn runHistory(ctx: *Context, limit: usize, seconds: u64) !void {
     const shown = found.items[0..@min(found.items.len, limit)];
 
     // The journal is a hint: without it the figures still stand. A guest
-    // tagged no-watch sends none, so it is not looked up.
+    // tagged no-watch sends none, so it is not looked up; nor is one whose
+    // peak is a coarse RRD step, since the minute after it says little.
     var logs: ?[]const history.Logs = null;
     if (w) |wd| {
         var asked: std.ArrayList(history.Guest) = .empty;
         for (shown) |f| {
-            if (isWatched(all, f.g.vmid)) try asked.append(a, f.g);
+            if (!isWatched(all, f.g.vmid)) continue;
+            if (f.source == .proxmox_rrd and (step orelse 0) > journal_step) continue;
+            try asked.append(a, f.g);
         }
         logs = try readJournal(ctx, &c, wd, asked.items);
     }
 
     var tasks: std.ArrayList(PastTask) = .empty;
+    // Read newest first: when the cap was hit before reaching the window's
+    // start, tasks inside the window may be missing.
+    var oldest: ?i64 = null;
+    for (recent) |t| if (t.start) |s| {
+        oldest = @min(oldest orelse s, s);
+    };
     for (recent) |t| {
         const start = t.start orelse continue;
         if (start > to or (t.end orelse to) < from) continue;
@@ -517,7 +536,8 @@ fn runHistory(ctx: *Context, limit: usize, seconds: u64) !void {
         .iowait = host.iowait,
         .load_peak = host.load_peak,
         .tasks = tasks.items,
-        .tasks_capped = recent.len >= task_limit,
+        .tasks_capped = recent.len >= task_limit and (oldest orelse to) > from,
+        .unread = unread.items,
         .guests = guests,
     };
     if (ctx.json()) return ui.json.envelope(ctx.out, .pve, view, .{
@@ -580,7 +600,11 @@ fn readExport(ctx: *Context, c: *pve.Client, w: vms.Vm, from: i64, to: i64, seco
         },
     };
     if (!r.ok()) {
-        why.* = try std.fmt.allocPrint(a, "reading Proxmox's metrics on {s} failed: {s}", .{ w.name, edge.firstLine(if (r.err.len > 0) r.err else r.out) });
+        const line = edge.firstLine(if (r.err.len > 0) r.err else r.out);
+        why.* = if (line.len > 0)
+            try std.fmt.allocPrint(a, "reading Proxmox's metrics on {s} failed: {s}", .{ w.name, line })
+        else
+            try std.fmt.allocPrint(a, "reading Proxmox's metrics on {s} failed: curl exited {?d}", .{ w.name, r.code });
         return null;
     }
     const m = history.parseMetrics(a, r.out, from, to) catch |err| switch (err) {
@@ -592,6 +616,12 @@ fn readExport(ctx: *Context, c: *pve.Client, w: vms.Vm, from: i64, to: i64, seco
     };
     if (m.host.peak == null) {
         why.* = try std.fmt.allocPrint(a, "{s} holds no Proxmox metrics for {s} in the window ('artoo watch status' checks the metric server)", .{ w.name, c.node });
+        return null;
+    }
+    // History that starts late in the window would hide what came before.
+    const first = m.host.first orelse from;
+    if (first > from + coverage_slack) {
+        why.* = try std.fmt.allocPrint(a, "{s} has Proxmox metrics for {s} only since {f}", .{ w.name, c.node, ui.values.absolute(first, &ctx.ui.zone) });
         return null;
     }
     return m;
@@ -615,24 +645,43 @@ fn readJournal(ctx: *Context, c: *pve.Client, w: vms.Vm, guests: []const history
     return try history.parseLogs(ctx.arena, r.out);
 }
 
+const GuestRrd = struct { g: ?history.Guest, step: ?u64 };
+
 /// One guest from Proxmox's RRD; `g` is null when it has no point in the
-/// window or never used CPU.
-fn guestRrd(c: *pve.Client, v: vms.Vm, tf: rrd.Timeframe, from: i64, to: i64) !struct { g: ?history.Guest, step: ?u64 } {
+/// window, never used CPU, or its figures are not finite.
+fn guestRrd(c: *pve.Client, v: vms.Vm, tf: rrd.Timeframe, from: i64, to: i64) !GuestRrd {
     const max = try rrd.read(c, v.vmid, tf, .MAX);
     const avg = try rrd.read(c, v.vmid, tf, .AVERAGE);
-    const s = rrd.summarize(max, avg, from, to, history.busy_share);
+    const s = rrd.summarize(max, avg, from, to, history.busy_share, tf.nominal());
     const peak = s.peak orelse return .{ .g = null, .step = s.step };
     if (peak <= 0) return .{ .g = null, .step = s.step };
     const n: f64 = @floatFromInt(s.maxcpu orelse 1);
+    const threads = peak * n;
+    const average = (s.average orelse 0) * n;
+    if (!std.math.isFinite(threads) or !std.math.isFinite(average)) return .{ .g = null, .step = s.step };
     return .{ .g = .{
         .vmid = v.vmid,
         .name = v.name,
         .vcpus = s.maxcpu,
-        .peak = peak * n,
+        .peak = threads,
         .peak_at = s.peak_at,
-        .average = (s.average orelse 0) * n,
+        .average = average,
         .busy_seconds = s.busy_seconds,
     }, .step = s.step };
+}
+
+/// `guestRrd`, or null with the guest noted in `unread` when Proxmox
+/// cannot give its RRD (one made seconds ago has none yet): one guest
+/// does not sink the rest.
+fn guestRrdOrNote(ctx: *Context, c: *pve.Client, v: vms.Vm, tf: rrd.Timeframe, from: i64, to: i64, unread: *std.ArrayList([]const u8)) !?GuestRrd {
+    return guestRrd(c, v, tf, from, to) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        else => {
+            ctx.diag = null;
+            try unread.append(ctx.arena, try std.fmt.allocPrint(ctx.arena, "{s} ({d})", .{ try k.clean(ctx, v.name), v.vmid }));
+            return null;
+        },
+    };
 }
 
 /// `17:00:50` within a day's window, the full date beyond.
@@ -666,6 +715,14 @@ fn renderHistory(ctx: *Context, v: PastView) !void {
             .value = try std.fmt.allocPrint(a, "Proxmox's RRD, one point per {f}: {s}", .{ ui.values.duration(v.rrd_step_seconds), v.fallback orelse "--" }),
             .role = .warn,
         }),
+    }
+    if (v.unread.len > 0) {
+        var names: std.ArrayList(u8) = .empty;
+        for (v.unread, 0..) |n, i| {
+            if (i > 0) try names.appendSlice(a, ", ");
+            try names.appendSlice(a, n);
+        }
+        try host.append(a, .{ .key = "Not read", .value = try std.fmt.allocPrint(a, "{s}: Proxmox gave no RRD", .{names.items}), .role = .warn });
     }
     var cpu: std.ArrayList(u8) = .empty;
     try cpu.print(a, "peak {f}", .{ui.values.percent(v.cpu.peak)});
@@ -957,7 +1014,7 @@ test "host top --since: the window from the watchdog, a guest missing from it fr
     try testing.expectEqual(testkit.Exit.ok, g.h.run(&root, "host top --since 1h"));
     try testing.expectEqualStrings("GET /api2/json/nodes/pve/tasks?limit=500&source=all&since=1795965000&until=1796055000 HTTP/1.1", g.request(1));
     const q = g.body(3);
-    for ([_][]const u8{ "command=curl", "share_gt_over_time", "tfirst_over_time", "nodename", "3600s", "command=time%3D1796055000" }) |part|
+    for ([_][]const u8{ "command=curl", "count_gt_over_time", "tfirst_over_time", "nodename", "3600s", "command=time%3D1796055000" }) |part|
         try testing.expect(std.mem.find(u8, q, part) != null);
     // scarif is running but not in the export: its own RRD.
     try testing.expectEqualStrings("GET /api2/json/nodes/pve/qemu/202/rrddata?timeframe=hour&cf=MAX HTTP/1.1", g.request(5));
@@ -1025,7 +1082,7 @@ test "host top --since: refusals before anything is read; JSON with an unread jo
     try testing.expectEqualStrings("dagobah", guests[0].object.get("guest").?.string);
     try testing.expectEqualStrings("watchdog", guests[0].object.get("source").?.string);
     try testing.expect(guests[0].object.get("watched").?.bool);
-    try testing.expectEqual(@as(i64, 5), guests[0].object.get("busy_seconds").?.integer);
+    try testing.expectEqual(@as(i64, 30), guests[0].object.get("busy_seconds").?.integer);
     try testing.expect(guests[0].object.get("logs").? == .null);
     try testing.expectEqual(@as(i64, 600), parsed.object.get("meta").?.object.get("since_seconds").?.integer);
 }
@@ -1091,4 +1148,59 @@ test "host top --since: Proxmox's RRD when the watchdog has no metrics, fails, o
         "  --\n",
     });
     try testing.expectEqual(@as(usize, 34), g.sent());
+}
+
+test "host top --since: partial history, a guest without an RRD, the agent's own error, odd watchdogs" {
+    var g: testkit.Gateway = undefined;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The export starts 20 minutes into the hour: not trusted for it.
+    const late = try std.mem.replaceOwned(u8, a, history.sample_metrics, "\"1796051410\"", "\"1796052600\"");
+    const two_watch = "{\"data\":[{\"vmid\":202,\"name\":\"scarif\",\"status\":\"running\",\"tags\":\"artoo;role-watch\"},{\"vmid\":203,\"name\":\"hoth\",\"status\":\"running\",\"tags\":\"role-watch\"}]}";
+    const stopped_watch = "{\"data\":[{\"vmid\":202,\"name\":\"scarif\",\"status\":\"stopped\",\"tags\":\"artoo;role-watch\"}]}";
+    try g.init(&.{
+        // late export: RRD for all; dagobah's RRD refused, the rest read
+        .{ .respond = .{ .body = watch_list } },               .{ .respond = .{ .body = no_tasks } },
+        .{ .respond = .{ .body = agent_ping } },               .{ .respond = .{ .body = agent_pid } },
+        .{ .respond = .{ .body = try agentOut(a, 0, late) } }, .{ .respond = .{ .body = rrd.sample_node } },
+        .{ .respond = .{ .body = rrd.sample_node } },          .{ .respond = .{ .status = 400, .body = "{\"errors\":{\"rrd\":\"no such file\"}}" } },
+        .{ .respond = .{ .body = no_points } },                .{ .respond = .{ .body = no_points } },
+        .{ .respond = .{ .body = no_points } },                .{ .respond = .{ .body = no_points } },
+        // the agent refuses the exec
+        .{ .respond = .{ .body = watch_list } },               .{ .respond = .{ .body = no_tasks } },
+        .{ .respond = .{ .body = agent_ping } },               .{ .respond = .{ .status = 400, .body = "{\"errors\":{\"command\":\"refused\"}}" } },
+        .{ .respond = .{ .body = no_points } },                .{ .respond = .{ .body = no_points } },
+        .{ .respond = .{ .body = no_points } },                .{ .respond = .{ .body = no_points } },
+        .{ .respond = .{ .body = no_points } },                .{ .respond = .{ .body = no_points } },
+        .{ .respond = .{ .body = no_points } },                .{ .respond = .{ .body = no_points } },
+        // two watchdogs
+        .{ .respond = .{ .body = two_watch } },                .{ .respond = .{ .body = no_tasks } },
+        .{ .respond = .{ .body = no_points } },                .{ .respond = .{ .body = no_points } },
+        .{ .respond = .{ .body = no_points } },                .{ .respond = .{ .body = no_points } },
+        .{ .respond = .{ .body = no_points } },                .{ .respond = .{ .body = no_points } },
+        // a stopped one
+        .{ .respond = .{ .body = stopped_watch } },            .{ .respond = .{ .body = no_tasks } },
+        .{ .respond = .{ .body = no_points } },                .{ .respond = .{ .body = no_points } },
+        .{ .respond = .{ .body = no_points } },                .{ .respond = .{ .body = no_points } },
+    });
+    defer g.deinit();
+    g.h.hooks.now = history.sample_to;
+    const root = cli.group("artoo", "t", &.{@import("host.zig").group});
+
+    try testing.expectEqual(testkit.Exit.ok, g.h.run(&root, "host top --since 1h"));
+    try expectLines(g.h.stdout(), &.{
+        "  Source         Proxmox's RRD, one point per 1m: scarif has Proxmox metrics for pve only since ",
+        "  Not read       dagobah (104): Proxmox gave no RRD\n",
+    });
+    try testing.expectEqual(testkit.Exit.ok, g.h.run(&root, "host top --since 1h -o json"));
+    var parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, g.h.stdout(), .{});
+    try testing.expect(std.mem.startsWith(u8, parsed.object.get("data").?.object.get("fallback").?.string, "reading Proxmox's metrics on scarif failed: "));
+    try testing.expectEqual(testkit.Exit.ok, g.h.run(&root, "host top --since 1h -o json"));
+    parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, g.h.stdout(), .{});
+    try testing.expectEqualStrings("several VMs carry role-watch (scarif, hoth)", parsed.object.get("data").?.object.get("fallback").?.string);
+    try testing.expect(parsed.object.get("data").?.object.get("watchdog").? == .null);
+    try testing.expectEqual(testkit.Exit.ok, g.h.run(&root, "host top --since 1h"));
+    try expectLines(g.h.stdout(), &.{"  Source         Proxmox's RRD, one point per 1m: the watchdog scarif is stopped\n"});
+    try testing.expectEqual(@as(usize, 38), g.sent());
 }
