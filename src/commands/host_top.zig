@@ -2,7 +2,8 @@
 //! iowait, hwmon temperatures and fans, running tasks, and the busiest
 //! processes, a VM's kvm process named by its guest. Read-only: one fixed
 //! script over root SSH samples the host; the API names the guests and
-//! lists running tasks.
+//! lists running tasks. With `--since`, the same question over a past
+//! window, answered from the watchdog's history instead.
 
 const std = @import("std");
 const app = @import("../app.zig");
@@ -14,11 +15,19 @@ const top_data = @import("../pve/top.zig");
 const vms = @import("../pve/vm.zig");
 const task = @import("task.zig");
 const k = @import("node.zig");
+const watch = @import("watch.zig");
+const agent = @import("../pve/agent.zig");
+const history = @import("../watch/history.zig");
+const pve_task = @import("../pve/task.zig");
+const edge = @import("edge.zig");
 
 const Context = app.Context;
 
 const default_limit = 15;
 const default_interval = 2;
+/// History lists tasks that ran this long or longer, at most `shown_tasks`.
+const long_task = 60;
+const shown_tasks = 5;
 
 pub const top = struct {
     pub const name = "top";
@@ -40,16 +49,36 @@ pub const top = struct {
         \\so kernel workers of one kind group (kworker/3:1 under kworker). A temperature is marked only against the
         \\chip's own max and crit; without them it is shown as read. Many boards
         \\expose no fan speed without an extra kernel module.
+        \\
+        \\--since 10m (m, h or d; 1m-7d) looks back instead, for a burst that is
+        \\over by the time you look. It reads the watchdog VM (role-watch)
+        \\through its guest agent: Proxmox's metric export gives the host's and
+        \\each guest's CPU peak, when it was, the average, and how long the guest
+        \\stayed above half its vCPUs; Loki gives the systemd units that wrote
+        \\to each guest's journal in the minute up to 20 s after its peak,
+        \\which usually names the culprit. Proxmox records one point per guest every few
+        \\seconds, so a shorter burst shows averaged. The API lists the tasks
+        \\that ran in the window. Temperatures and the host's own processes
+        \\are not recorded: only a live run shows them.
     ;
     pub const flags = [_]cli.Flag{
-        .{ .long = "limit", .short = 'l', .kind = .int, .metavar = "N", .default = "15", .help = "Rows of processes, 1-100" },
-        .{ .long = "interval", .short = 'i', .kind = .int, .metavar = "SECONDS", .default = "2", .help = "Sample length, 1-10 seconds" },
+        .{ .long = "limit", .short = 'l', .kind = .int, .metavar = "N", .default = "15", .help = "Rows of processes (of guests with --since), 1-100" },
+        .{ .long = "interval", .short = 'i', .kind = .int, .metavar = "SECONDS", .default = "2", .help = "Sample length, 1-10 seconds (not with --since)" },
+        .{ .long = "since", .kind = .string, .metavar = "DURATION", .help = "Look back over the last 10m, 1h, 2d (1m-7d) from the watchdog's history" },
     };
-    pub const examples = [_][]const u8{ "artoo host top", "artoo host top -i 5 -l 30", "artoo host top -o json" };
+    pub const examples = [_][]const u8{ "artoo host top", "artoo host top -i 5 -l 30", "artoo host top --since 1h", "artoo host top -o json" };
 
     pub fn run(ctx: *Context, args: cli.Args(@This())) !void {
         const limit = args.int("limit") orelse default_limit;
         if (limit < 1 or limit > 100) return ctx.fail(error.Usage, "--limit must be 1-100, got {d}", .{limit});
+        if (args.string("since")) |text| {
+            if (args.int("interval") != null) return ctx.fail(error.Usage, "--interval sets a live sample's length; --since reads history: use one", .{});
+            const seconds = history.parseSince(text) orelse
+                return ctx.fail(error.Usage, "--since takes minutes, hours or days (10m, 1h, 2d), got '{s}'", .{try k.clean(ctx, text)});
+            if (seconds < history.min_since or seconds > history.max_since)
+                return ctx.fail(error.Usage, "--since must be 1m-7d, got '{s}'", .{try k.clean(ctx, text)});
+            return runHistory(ctx, @intCast(limit), seconds);
+        }
         const interval = args.int("interval") orelse default_interval;
         if (interval < top_data.min_interval or interval > top_data.max_interval)
             return ctx.fail(error.Usage, "--interval must be {d}-{d} seconds, got {d}", .{ top_data.min_interval, top_data.max_interval, interval });
@@ -278,6 +307,243 @@ fn threadPercent(a: std.mem.Allocator, threads: f64) ![]const u8 {
     return if (pct < 10) std.fmt.allocPrint(a, "{d:.1}%", .{pct}) else std.fmt.allocPrint(a, "{d:.0}%", .{pct});
 }
 
+// ---------------------------------------------------------------- history
+
+const PastTask = struct {
+    handle: []const u8,
+    upid: []const u8,
+    user: []const u8,
+    start: ?i64,
+    end: ?i64,
+    /// Null while still running.
+    status: ?[]const u8,
+};
+
+const PastGuest = struct {
+    vmid: u32,
+    guest: []const u8,
+    vcpus: ?u32,
+    /// Busy threads (1 = one thread).
+    peak: f64,
+    peak_at: ?i64,
+    average: f64,
+    busy_seconds: u64,
+    /// Journal lines by unit around the peak; null when not read.
+    logs: ?[]const history.Unit,
+};
+
+const PastView = struct {
+    node: []const u8,
+    watchdog: []const u8,
+    since_seconds: u64,
+    from: i64,
+    to: i64,
+    cpus: ?u32,
+    cpu: struct { peak: ?f64, peak_at: ?i64, average: ?f64 },
+    iowait: ?f64,
+    load_peak: ?f64,
+    tasks: []const PastTask,
+    guests: []const PastGuest,
+};
+
+fn runHistory(ctx: *Context, limit: usize, seconds: u64) !void {
+    const a = ctx.arena;
+    var c = try pve.Client.open(ctx);
+    defer c.deinit();
+    const w = try watch.watchVm(ctx, &c);
+    const recent = try task.list(&c, 50, .all);
+    const to = ctx.ui.now;
+    const from = to - @as(i64, @intCast(seconds));
+
+    ctx.busy("reading the last {f} from {s}", .{ ui.values.duration(seconds), w.name });
+    const q = try history.query(a, c.node, seconds);
+    const r = try agent.exec(&c, w.vmid, &.{
+        "curl",             "-fsS",                                       "-G",               "--max-time",                                 "30", history.metrics_url,
+        "--data-urlencode", try std.fmt.allocPrint(a, "query={s}", .{q}), "--data-urlencode", try std.fmt.allocPrint(a, "time={d}", .{to}),
+    }, null, 60_000);
+    if (!r.ok()) return ctx.fail(error.Protocol, "reading Proxmox's metrics on {s} failed: {s}", .{ w.name, try k.clean(ctx, edge.firstLine(if (r.err.len > 0) r.err else r.out)) });
+    const m = history.parseMetrics(a, r.out, seconds) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        error.Malformed => return ctx.fail(error.Protocol, "VictoriaMetrics on {s} sent an unexpected answer", .{w.name}),
+    };
+    if (m.host.peak == null)
+        return ctx.fail(error.NotFound, "{s} holds no Proxmox metrics for {s} in the last {f}; 'artoo watch status' checks the metric server", .{ w.name, try k.clean(ctx, c.node), ui.values.duration(seconds) });
+    const shown = m.guests[0..@min(m.guests.len, limit)];
+
+    // The journal is a hint: without it the figures still stand.
+    var logs: ?[]const history.Logs = null;
+    const input = try history.logsInput(a, shown);
+    if (input.len > 0) {
+        const each = std.mem.count(u8, input, "\n");
+        const budget: u64 = 30_000 + each * history.log_seconds_each * 1000;
+        const lr: ?agent.Result = agent.exec(&c, w.vmid, &.{ "sh", "-c", history.logs_script }, input, budget) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            else => blk: {
+                ctx.diag = null;
+                break :blk null;
+            },
+        };
+        if (lr) |res| if (res.ok()) {
+            logs = try history.parseLogs(a, res.out);
+        };
+    }
+
+    var tasks: std.ArrayList(PastTask) = .empty;
+    for (recent) |t| {
+        const start = t.start orelse continue;
+        if (start > to or (t.end orelse to) < from) continue;
+        try tasks.append(a, .{
+            .handle = try k.clean(ctx, t.handle),
+            .upid = try k.clean(ctx, t.upid),
+            .user = try k.clean(ctx, t.user),
+            .start = t.start,
+            .end = t.end,
+            .status = if (t.exitstatus) |s| try k.clean(ctx, s) else null,
+        });
+    }
+
+    const guests = try a.alloc(PastGuest, shown.len);
+    for (shown, guests) |g, *out| {
+        var units: ?[]const history.Unit = null;
+        if (logs) |all| for (all) |l| {
+            if (!std.mem.eql(u8, l.host, g.name)) continue;
+            if (l.units) |us| {
+                const clean = try a.alloc(history.Unit, us.len);
+                for (us, clean) |u, *cu| cu.* = .{ .unit = try k.clean(ctx, u.unit), .lines = u.lines };
+                units = clean;
+            }
+            break;
+        };
+        out.* = .{
+            .vmid = g.vmid,
+            .guest = try k.clean(ctx, g.name),
+            .vcpus = g.vcpus,
+            .peak = g.peak,
+            .peak_at = g.peak_at,
+            .average = g.average,
+            .busy_seconds = g.busy_seconds,
+            .logs = units,
+        };
+    }
+
+    const view: PastView = .{
+        .node = try k.clean(ctx, c.node),
+        .watchdog = try k.clean(ctx, w.name),
+        .since_seconds = seconds,
+        .from = from,
+        .to = to,
+        .cpus = m.host.cpus,
+        .cpu = .{ .peak = m.host.peak, .peak_at = m.host.peak_at, .average = m.host.average },
+        .iowait = m.host.iowait,
+        .load_peak = m.host.load_peak,
+        .tasks = tasks.items,
+        .guests = guests,
+    };
+    if (ctx.json()) return ui.json.envelope(ctx.out, .pve, view, .{
+        .collected_at = ctx.ui.now,
+        .since_seconds = seconds,
+        .cpu_unit = "cpu and iowait: fraction of host threads; guests[].peak and average: busy threads (1 = one thread)",
+    });
+    try k.header(ctx, &c);
+    try renderHistory(ctx, view);
+}
+
+/// `17:00:50` within a day's window, the full date beyond.
+fn moment(ctx: *Context, t: ?i64, long: bool) ![]const u8 {
+    const at = t orelse return "--";
+    if (long) return std.fmt.allocPrint(ctx.arena, "{f}", .{ui.values.absolute(at, &ctx.ui.zone)});
+    return std.fmt.allocPrint(ctx.arena, "{f}", .{ui.values.clockSeconds(at, &ctx.ui.zone)});
+}
+
+fn renderHistory(ctx: *Context, v: PastView) !void {
+    const a = ctx.arena;
+    const long = v.since_seconds > 86400;
+
+    var host: std.ArrayList(ui.blocks.Field) = .empty;
+    try host.append(a, .{ .key = "Window", .value = try std.fmt.allocPrint(a, "last {f}, {s} to {s}", .{
+        ui.values.duration(v.since_seconds), try moment(ctx, v.from, long), try moment(ctx, v.to, long),
+    }) });
+    var cpu: std.ArrayList(u8) = .empty;
+    try cpu.print(a, "peak {f}", .{ui.values.percent(v.cpu.peak)});
+    if (v.cpus) |n| try cpu.print(a, " of {d} threads", .{n});
+    if (v.cpu.peak_at) |t| try cpu.print(a, " at {s}", .{try moment(ctx, t, long)});
+    try cpu.print(a, ", average {f}, iowait {f}", .{ ui.values.percent(v.cpu.average), ui.values.percent(v.iowait) });
+    try host.append(a, .{ .key = "CPU", .value = cpu.items });
+    try host.append(a, .{ .key = "Load", .value = if (v.load_peak) |l| try std.fmt.allocPrint(a, "peak {d:.2} (1 min)", .{l}) else "--" });
+
+    // A task that keeps a CPU busy runs for minutes (a backup, a disk
+    // import); the many quick ones (a start, a snapshot) are only counted.
+    const Long = struct { t: PastTask, took: u64 };
+    var long_tasks: std.ArrayList(Long) = .empty;
+    for (v.tasks) |t| {
+        const start = t.start orelse continue;
+        const took: u64 = @intCast(@max((t.end orelse v.to) - start, 0));
+        if (took >= long_task) try long_tasks.append(a, .{ .t = t, .took = took });
+    }
+    std.sort.insertion(Long, long_tasks.items, {}, struct {
+        fn f(_: void, x: Long, y: Long) bool {
+            return x.took > y.took;
+        }
+    }.f);
+    var tasks: std.ArrayList(ui.blocks.Field) = .empty;
+    for (long_tasks.items[0..@min(long_tasks.items.len, shown_tasks)]) |l| try tasks.append(a, .{
+        .key = l.t.handle,
+        .value = try std.fmt.allocPrint(a, "{s}, {s}, {f}", .{ l.t.user, l.t.status orelse "running", ui.values.duration(l.took) }),
+        .role = if (l.t.status) |s| (if (pve_task.succeeded(s)) |warn| (if (warn) .warn else .text) else .fail) else .text,
+    });
+    const rest = v.tasks.len - tasks.items.len;
+    if (v.tasks.len == 0)
+        try tasks.append(a, .{ .key = "In the window", .value = "none", .role = .muted })
+    else if (rest > 0) try tasks.append(a, .{
+        .key = if (tasks.items.len == 0) "In the window" else "More",
+        .value = try std.fmt.allocPrint(a, "{d} {s} ('artoo task ls')", .{ rest, if (long_tasks.items.len > shown_tasks) "more" else "under a minute" }),
+        .role = .muted,
+    });
+
+    try ui.blocks.detail(ctx.out, &ctx.ui, &.{
+        .{ .title = "Host", .fields = host.items },
+        .{ .title = "Sensors", .fields = &.{.{ .key = "Temperatures", .value = "not recorded; 'artoo host top' without --since reads them live", .role = .muted }} },
+        .{ .title = "Tasks", .fields = tasks.items },
+    });
+    try ctx.out.writeByte('\n');
+
+    if (v.guests.len == 0) {
+        try ctx.out.print("{s}No guest used CPU in the window.{s}\n", .{ ctx.ui.palette.on(.muted), ctx.ui.palette.off(.muted) });
+        return;
+    }
+    const rows = try a.alloc([]const ui.table.Cell, v.guests.len);
+    for (v.guests, rows) |g, *row| {
+        const cells = try a.alloc(ui.table.Cell, 6);
+        cells[0] = .{ .text = try std.fmt.allocPrint(a, "{s} ({d})", .{ g.guest, g.vmid }), .role = .id };
+        cells[1] = .{ .text = try threadPercent(a, g.peak) };
+        cells[2] = .{ .text = try moment(ctx, g.peak_at, long) };
+        cells[3] = .{ .text = try threadPercent(a, g.average) };
+        cells[4] = if (g.busy_seconds > 0) .{ .text = try std.fmt.allocPrint(a, "{f}", .{ui.values.duration(g.busy_seconds)}) } else .{ .text = "--", .role = .muted };
+        cells[5] = try journal(a, g.logs);
+        row.* = cells;
+    }
+    try ui.table.render(ctx.out, &ctx.ui, a, &.{
+        .{ .title = "GUEST", .truncate = false },
+        .{ .title = "PEAK", .alignment = .right, .truncate = false },
+        .{ .title = "AT", .truncate = false },
+        .{ .title = "AVERAGE", .alignment = .right, .drop = 2 },
+        .{ .title = "BUSY", .alignment = .right, .drop = 1 },
+        .{ .title = "JOURNAL AT THE PEAK", .min = 12 },
+    }, rows);
+}
+
+/// The busiest units: `worker.service 23, embedder.service 12`.
+fn journal(a: std.mem.Allocator, logs: ?[]const history.Unit) !ui.table.Cell {
+    const units = logs orelse return .{ .text = "--", .role = .muted };
+    if (units.len == 0) return .{ .text = "quiet", .role = .muted };
+    var text: std.ArrayList(u8) = .empty;
+    for (units[0..@min(units.len, history.shown_units)], 0..) |u, i| {
+        if (i > 0) try text.appendSlice(a, ", ");
+        try text.print(a, "{s} {d}", .{ if (u.unit.len > 0) u.unit else "(no unit)", u.lines });
+    }
+    return .{ .text = text.items };
+}
+
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
@@ -443,4 +709,107 @@ test "host top: no sensors, nothing busy" {
             return error.TestUnexpectedResult;
         }
     }
+}
+
+const watch_list = "{\"data\":[{\"vmid\":202,\"name\":\"scarif\",\"status\":\"running\",\"tags\":\"artoo;role-watch\"},{\"vmid\":104,\"name\":\"dagobah\",\"status\":\"running\"},{\"vmid\":105,\"name\":\"naboo\",\"status\":\"running\"}]}";
+const agent_pid = "{\"data\":{\"pid\":42}}";
+const agent_ping = "{\"data\":{\"result\":{}}}";
+/// A finished task from 1970 (outside any window) and one still running.
+const past_tasks = "{\"data\":[{\"upid\":\"UPID:pve:0006B482:00B442ED:6ACA1C3A:vzdump:104:root@pam:\",\"type\":\"vzdump\",\"id\":\"104\",\"user\":\"root@pam\",\"starttime\":1},{\"upid\":\"UPID:pve:0006B483:00B442EE:6ACA1C3B:qmstart:105:root@pam:\",\"type\":\"qmstart\",\"id\":\"105\",\"user\":\"root@pam\",\"starttime\":1,\"endtime\":2,\"status\":\"OK\"}]}";
+
+fn agentOut(a: std.mem.Allocator, code: i64, out: []const u8) ![]const u8 {
+    return std.json.Stringify.valueAlloc(a, .{ .data = .{ .exited = 1, .exitcode = code, .@"out-data" = out, .@"err-data" = "" } }, .{});
+}
+
+test "host top --since: the window from the watchdog, guests with their journal at the peak" {
+    var g: testkit.Gateway = undefined;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try g.init(&.{
+        .{ .respond = .{ .body = watch_list } },                                 .{ .respond = .{ .body = agent_ping } },
+        .{ .respond = .{ .body = past_tasks } },                                 .{ .respond = .{ .body = agent_pid } },
+        .{ .respond = .{ .body = try agentOut(a, 0, history.sample_metrics) } }, .{ .respond = .{ .body = agent_pid } },
+        .{ .respond = .{ .body = try agentOut(a, 0, history.sample_logs) } },
+    });
+    defer g.deinit();
+    const root = cli.group("artoo", "t", &.{@import("host.zig").group});
+
+    try testing.expectEqual(testkit.Exit.ok, g.h.run(&root, "host top --since 1h"));
+    try testing.expectEqualStrings("GET /api2/json/nodes/pve/tasks?limit=50&source=all HTTP/1.1", g.request(2));
+    const q = g.body(3);
+    for ([_][]const u8{ "command=curl", "share_gt_over_time", "nodename", "3600s", "command=time%3D" }) |part|
+        try testing.expect(std.mem.find(u8, q, part) != null);
+    try testing.expect(std.mem.find(u8, g.body(5), "dagobah") != null);
+    try testing.expect(std.mem.find(u8, g.body(5), "1796054470") != null);
+    const out = g.h.stdout();
+    for ([_][]const u8{
+        "  Window            last 1h, ",
+        "  CPU               peak 6.9% of 32 threads at ",
+        ", average 1.0%, iowait 0.1%\n",
+        "  Load              peak 1.16 (1 min)\n",
+        "  Temperatures      not recorded; 'artoo host top' without --since reads them live\n",
+        "  vzdump:104@",
+        "root@pam, running, ",
+        "GUEST          PEAK  AT        AVERAGE  BUSY  JOURNAL AT THE PEAK\n",
+        "dagobah (104)  194%  ",
+        "     4.0%   30s  worker.service 23, embedder.service 12, init.scope 3\n",
+        "naboo (105)     10%  ",
+        "     4.0%    --  --\n",
+    }) |line| {
+        if (std.mem.find(u8, out, line) == null) {
+            std.debug.print("missing: {s}\n--- output:\n{s}\n", .{ line, out });
+            return error.TestUnexpectedResult;
+        }
+    }
+    try testing.expect(std.mem.find(u8, out, "qmstart") == null);
+    try testing.expectEqual(@as(usize, 7), g.sent());
+}
+
+test "host top --since: refusals before anything is read; JSON; no metrics; journal unread" {
+    var g: testkit.Gateway = undefined;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const empty = "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[]}}";
+    try g.init(&.{
+        // -o json, the journal query failing
+        .{ .respond = .{ .body = watch_list } },                                 .{ .respond = .{ .body = agent_ping } },
+        .{ .respond = .{ .body = "{\"data\":[]}" } },                            .{ .respond = .{ .body = agent_pid } },
+        .{ .respond = .{ .body = try agentOut(a, 0, history.sample_metrics) } }, .{ .respond = .{ .body = agent_pid } },
+        .{ .respond = .{ .body = try agentOut(a, 1, "") } },
+        // no metrics for the node
+                            .{ .respond = .{ .body = watch_list } },
+        .{ .respond = .{ .body = agent_ping } },                                 .{ .respond = .{ .body = "{\"data\":[]}" } },
+        .{ .respond = .{ .body = agent_pid } },                                  .{ .respond = .{ .body = try agentOut(a, 0, empty) } },
+        // VictoriaMetrics refuses the query
+        .{ .respond = .{ .body = watch_list } },                                 .{ .respond = .{ .body = agent_ping } },
+        .{ .respond = .{ .body = "{\"data\":[]}" } },                            .{ .respond = .{ .body = agent_pid } },
+        .{ .respond = .{ .body = try agentOut(a, 22, "") } },
+    });
+    defer g.deinit();
+    const root = cli.group("artoo", "t", &.{@import("host.zig").group});
+
+    for ([_][]const u8{ "host top --since 1h -i 2", "host top --since 5s", "host top --since 0m", "host top --since 8d", "host top --since 1h -l 0" }) |line|
+        try testing.expectEqual(testkit.Exit.usage, g.h.run(&root, line));
+    try testing.expectEqual(@as(usize, 0), g.sent());
+
+    try testing.expectEqual(testkit.Exit.ok, g.h.run(&root, "host top --since 10m -l 1 -o json"));
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, g.h.stdout(), .{});
+    const data = parsed.object.get("data").?.object;
+    try testing.expectEqualStrings("scarif", data.get("watchdog").?.string);
+    try testing.expectEqual(@as(i64, 600), data.get("since_seconds").?.integer);
+    try testing.expectEqual(@as(i64, 32), data.get("cpus").?.integer);
+    try testing.expectEqual(@as(f64, 0.069), data.get("cpu").?.object.get("peak").?.float);
+    const guests = data.get("guests").?.array.items;
+    try testing.expectEqual(@as(usize, 1), guests.len);
+    try testing.expectEqualStrings("dagobah", guests[0].object.get("guest").?.string);
+    try testing.expectEqual(@as(i64, 5), guests[0].object.get("busy_seconds").?.integer);
+    try testing.expect(guests[0].object.get("logs").? == .null);
+    try testing.expectEqual(@as(i64, 600), parsed.object.get("meta").?.object.get("since_seconds").?.integer);
+
+    try testing.expectEqual(testkit.Exit.usage, g.h.run(&root, "host top --since 1h"));
+    try testing.expect(std.mem.find(u8, g.h.stderr(), "scarif holds no Proxmox metrics for pve in the last 1h; 'artoo watch status' checks the metric server") != null);
+    try testing.expectEqual(testkit.Exit.network, g.h.run(&root, "host top --since 1h"));
+    try testing.expect(std.mem.find(u8, g.h.stderr(), "reading Proxmox's metrics on scarif failed") != null);
 }

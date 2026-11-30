@@ -183,20 +183,27 @@ pub fn absolute(t: ?i64, zone: *const Zone) Absolute {
     return .{ .t = t, .zone = zone };
 }
 
-/// `14:32` in the given zone.
+/// `14:32` (or `14:32:05`) in the given zone.
 pub const Clock = struct {
     t: i64,
     zone: *const Zone,
+    seconds: bool = false,
 
     pub fn format(c: Clock, w: *Io.Writer) Io.Writer.Error!void {
         const local = c.t + c.zone.offsetAt(c.t);
         const ds: std.time.epoch.DaySeconds = .{ .secs = @intCast(@mod(local, 86400)) };
         try w.print("{d:0>2}:{d:0>2}", .{ ds.getHoursIntoDay(), ds.getMinutesIntoHour() });
+        if (c.seconds) try w.print(":{d:0>2}", .{ds.getSecondsIntoMinute()});
     }
 };
 
 pub fn clock(t: i64, zone: *const Zone) Clock {
     return .{ .t = t, .zone = zone };
+}
+
+/// `14:32:05`.
+pub fn clockSeconds(t: i64, zone: *const Zone) Clock {
+    return .{ .t = t, .zone = zone, .seconds = true };
 }
 
 /// UTC offsets from the system zone file (`/etc/localtime`, TZif). Times
@@ -296,6 +303,7 @@ test "absolute time with zone transitions" {
     try expectFmt("2026-10-10 12:32:05", absolute(1791635525, &Zone.utc));
     try expectFmt("--", absolute(null, &zone));
     try expectFmt("14:32", clock(1791635525, &zone));
+    try expectFmt("14:32:05", clockSeconds(1791635525, &zone));
 }
 
 test "zone file parses (system zone when present)" {

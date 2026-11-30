@@ -106,7 +106,7 @@ artoo config export FILE [--stdin] [--force] [--guest-passwords] | import FILE [
                                       artoo's setup to another machine (§6.1)
 
 artoo host show | health [CHECK…]     Proxmox node: versions, CPU/RAM/load, uptime; CHECK: api, node, storage, tasks, zfs, services
-artoo host top [-l N] [-i SECONDS]    what keeps the node busy: CPU, temperatures, processes by guest (§11)
+artoo host top [-l N] [-i SECONDS | --since DURATION]   what keeps the node busy: CPU, temperatures, processes by guest; or over a past window (§11)
 artoo storage ls | show STORAGE
 artoo task ls [--running|--failed] [-l N] | show TASK | log TASK [-a|--all] | wait TASK [--max-wait SECONDS]
 
@@ -365,7 +365,8 @@ printed, so the output is the same as without it.
 - **Details:** `vm verify --all` and `status` count finished guests or
   sections and name the ones still running (`3/5 done, waiting on edge,
   tunnel`); `doctor --connect` names the API being probed; `host top`
-  says how long it samples (`sampling for 2s`); other commands
+  says how long it samples (`sampling for 2s`) or what it reads (`reading
+  the last 1h from scarif`); other commands
   show only the path and elapsed time. Details from concurrent tasks are
   serialized.
 
@@ -1535,7 +1536,7 @@ logs are lost with the VM (backups are out of scope, §1).
   | Object | Series | Labels |
   | --- | --- | --- |
   | node | `cpustat_*`, `memory_*`, `blockstat_*`, `system_uptime` | `object="nodes"`, `host="pve"` |
-  | guest | `system_*` (`cpu`, `mem`, `maxmem`, `uptime`, …), `blockstat_*`, `nics_*` | `object="qemu"`, `host=<VM name>`, `vmid` |
+  | guest | `system_*` (`cpu`, `mem`, `maxmem`, `uptime`, …), `blockstat_*`, `nics_*` | `object="qemu"`, `host=<VM name>`, `vmid`, `nodename=<node>` |
   | storage | `system_used`, `system_total`, `system_avail` | `object="storages"`, `host=<storage>` |
 
 - **`artoo watch status`** (read-only, through the guest agent and the PVE
@@ -2552,8 +2553,10 @@ the command help; warnings do not fail. Total connection or
 authentication failure keeps exit 4/3; otherwise any failed or not-run
 requested check exits 8.
 
-`artoo host top [-l N] [-i SECONDS]` samples what keeps the node busy
-(loud fans, high load). It is a snapshot, not a refreshing view.
+`artoo host top [-l N] [-i SECONDS | --since DURATION]` samples what
+keeps the node busy (loud fans, high load). It is a snapshot, not a refreshing view. With
+`--since DURATION` it answers the same question for a past window
+instead, from the watchdog's history (below).
 
 - **Read over root SSH** (`pve.ssh_host`, `pve.ssh_identity`, the options
   of §9.2's snippet placement): one fixed ASCII script, fed to `sh -s` on stdin so root's login
@@ -2606,6 +2609,79 @@ requested check exits 8.
   `hwmon`, `label`, `rpm`; `tasks[]` `handle`, `upid`, `user`, `start`;
   `processes[]` `command`, `vmid`, `guest`, `threads` (busy threads),
   `procs`. `meta` has `collected_at`, `interval_seconds` and `cpu_unit`.
+- **History (`--since DURATION`)**, for a burst that is over by the time
+  anyone looks. DURATION is digits and `m`, `h` or `d` (`10m`, `1h`,
+  `2d`), 1m–7d; the window ends now.
+  - **Source:** the watchdog (§9.9: the one running VM tagged
+    `role-watch`, its agent answering; otherwise the refusals of `watch
+    status`), through its guest agent: `curl` on the watchdog to
+    VictoriaMetrics and Loki on `localhost`, so no port opens. Proxmox's
+    metric export (§9.9's table) gives the node's and each guest's CPU;
+    the guests' journals in Loki name what ran. Temperatures and the
+    host's own processes are not recorded; the Sensors section says so.
+  - **One MetricsQL query** (`/api/v1/query` at the window's end, every
+    figure a series tagged `stat`, joined by `union`): for the node
+    (`object="nodes"`, `host=<node>`) the thread count
+    (`cpustat_cpus`), the peak, its time and the average of
+    `cpustat_cpu`, the average of `cpustat_wait` (iowait) and the peak
+    of `cpustat_avg1`; for each guest (`object="qemu"`,
+    `nodename=<node>`) the peak, its time (`tmax_over_time`) and the
+    average of `system_cpu`, the share of samples above half its vCPUs
+    (`share_gt_over_time(…, 0.5)`), and its vCPUs (`system_cpus`).
+    Proxmox records one point per pvestatd cycle, so a shorter burst
+    shows averaged into its point.
+  - **Arithmetic:** a guest's figures are Proxmox's share of its vCPUs
+    times their number: busy threads, as the live table (a 2-vCPU guest
+    fully busy peaks at 200%). BUSY is the share above half its vCPUs
+    times the window. A guest is one VMID with one name (a renamed guest
+    is two); without a `system_cpus` series it counts as 1 vCPU. Guests
+    with no peak series or a peak of 0 (idle, templates) are left out;
+    the rest are ordered by peak, then average, then VMID, and the first
+    `-l` (1–100, default 15) are shown. A series without a VMID or with a
+    non-finite value is skipped. The node has no metrics in the window
+    when it has no `cpustat_cpu` peak.
+  - **The journal at the peak:** for each shown guest, one fixed script
+    on the watchdog (names and times on its stdin, each checked there:
+    a name of `a-z`, `0-9`, `-`; a time of digits) counts the guest's
+    Loki lines by systemd `unit` over the 60 s ending 20 s after its
+    peak (`sum by (unit) (count_over_time({host="<guest>"}[60s]))`),
+    each query limited to 5 s and the script to 30 s plus 5 s per guest.
+    A guest without a peak time, or whose name the script would skip
+    (also one over 63 characters), is not looked up. The three busiest
+    units are shown, ties by name; lines without a unit read `(no unit)`
+    (JSON `""`), and a journal with no lines in that minute reads
+    `quiet`; JSON keeps every unit. The journal is a hint: when it cannot
+    be read (the script fails or times out, or Loki's answer is not a
+    successful vector) the column shows `--` (JSON `null`) and the
+    command still succeeds.
+  - **Tasks:** of the node's 50 most recent tasks (`source=all`), those
+    that overlap the window (a task without a start time is skipped; one
+    still running lasts until now). The text lists those that ran a
+    minute or longer, longest first, at most 5, each as `user, status
+    (or running), duration` (a failed one marked failure, one with
+    warnings warning), and counts the rest on one line: "N under a
+    minute ('artoo task ls')", or "N more (…)" when longer tasks were
+    left out too; `none` when no task overlaps. JSON lists them all.
+  - **Exits:** a malformed DURATION, one out of range, or `--since` with
+    `-i` exits 2 before anything is read; `-l` as above. No watchdog
+    exits 2, one stopped or with a silent agent 5. A failed query ("reading
+    Proxmox's metrics on <watchdog> failed") or an answer that is not a
+    successful vector exits 4; no node series in the window ("<watchdog>
+    holds no Proxmox metrics for <node> in the last 1h") exits 2.
+  - **Output:** Host (Window `last 1h, 16:18:32 to 17:18:32`; CPU peak of
+    the threads at its time, average and iowait; the 1-minute load's
+    peak), Sensors (temperatures not recorded), Tasks, then the table
+    GUEST, PEAK, AT, AVERAGE, BUSY, JOURNAL AT THE PEAK (on a narrow
+    terminal AVERAGE drops first, then BUSY; BUSY reads `--` for none),
+    or "No guest used CPU in the window." Times are
+    `HH:MM:SS`, with the date when the window is over a day. JSON:
+    `node`, `watchdog`, `since_seconds`, `from`, `to` (Unix seconds),
+    `cpus`, `cpu` (`peak`, `peak_at`, `average`: fractions of the host's
+    threads), `iowait`, `load_peak`, `tasks[]` (`handle`, `upid`,
+    `user`, `start`, `end`, `status`: null while running), `guests[]`
+    (`vmid`, `guest`, `vcpus`, `peak`, `peak_at`, `average` in busy
+    threads, `busy_seconds`, `logs`: `[{unit, lines}]` or null). `meta`
+    has `collected_at`, `since_seconds` and `cpu_unit`.
 
 ## 12. Architecture
 
@@ -2627,7 +2703,8 @@ src/
   pve/ unifi/ cloudflare/ tailscale/   API clients and typed resources (§7, §10, §14, §17);
                           pve/ also root SSH to the host (ssh.zig) and `host top`'s script and arithmetic (top.zig)
   guest/                  crypt512, vendor data, images, names, apt, host keys, payload/
-  edge/, watch/           files rendered for the edge VM (§9.7) and the watchdog (§9.9)
+  edge/, watch/           files rendered for the edge VM (§9.7) and the watchdog (§9.9);
+                          watch/ also `host top --since`'s queries and their answers (history.zig)
   update/                 self-update (§16)
   rex/                    Rex on guests: setup, state, agy bridge, agent profile, permissions, hosts (§18)
   testkit.zig             test harness (§13)
