@@ -2619,13 +2619,35 @@ instead, from the watchdog's history (below).
 - **History (`--since DURATION`)**, for a burst that is over by the time
   anyone looks. DURATION is digits and `m`, `h` or `d` (`10m`, `1h`,
   `2d`), 1m–7d; the window ends now.
-  - **Source:** the watchdog (§9.9: the one running VM tagged
-    `role-watch`, its agent answering; otherwise the refusals of `watch
-    status`), through its guest agent: `curl` on the watchdog to
-    VictoriaMetrics and Loki on `localhost`, so no port opens. Proxmox's
-    metric export (§9.9's table) gives the node's and each guest's CPU;
-    the guests' journals in Loki name what ran. Temperatures and the
-    host's own processes are not recorded; the Sensors section says so.
+  - **Source:** the watchdog (§9.9) when it can answer: the one VM
+    tagged `role-watch` (not a template), running, its agent answering,
+    read through that agent: `curl` on the watchdog to VictoriaMetrics
+    and Loki on `localhost`, so no port opens. Proxmox's metric export
+    (§9.9's table) gives the node's and each guest's CPU; the guests'
+    journals in Loki name what ran. Temperatures and the host's own
+    processes are not recorded; the Sensors section says so.
+  - **Fallback: Proxmox's RRD.** When the watchdog cannot answer (no VM
+    tagged `role-watch`, several, one not running or whose agent does
+    not answer, a failed query, an unreadable answer, or no node series
+    in the window), the figures come from Proxmox's own round-robin
+    history instead (`/nodes/<node>/rrddata` and
+    `/nodes/<node>/qemu/<vmid>/rrddata`, `timeframe` `hour` up to 1h,
+    `day` up to 1d, `week` beyond; `cf=MAX` for peaks and the load,
+    `cf=AVERAGE` for averages, iowait and BUSY): the node, and every
+    running guest that is not a template. This is no error: the Source
+    line names the RRD, its point spacing and the reason (warning
+    role), JSON `source: "proxmox_rrd"` and `fallback`. With the
+    watchdog answering, a running guest with no series in the export is
+    read from the RRD the same way (the Source line counts them, JSON
+    `guests[].source`). An RRD point is the average (or maximum) of its
+    step, stamped with the step's end: one minute for an hour or a day,
+    30 minutes for a week, so a burst shorter than the step shows
+    smaller; points whose step ends after `from` and by `to` plus one
+    step count. The peak is the largest MAX share and its stamp; the
+    average the mean of the AVERAGE shares; BUSY the AVERAGE steps above
+    half the guest's vCPUs times the step; vCPUs are `maxcpu`. Points
+    without a time or a CPU share are dropped. The journal is still read
+    when the watchdog's agent answers.
   - **One MetricsQL query** (`/api/v1/query` at the window's end, every
     figure a series tagged `stat`, joined by `union`): for the node
     (`object="nodes"`, `host=<node>`) the thread count
@@ -2662,7 +2684,10 @@ instead, from the watchdog's history (below).
     each query limited to 5 s and the script to 30 s plus 5 s per guest.
     A guest without a peak time, or whose name the script would skip or
     is over 63 characters (artoo checks both before feeding it), is not
-    looked up: its column shows `--` (JSON `null`). The three busiest
+    looked up: its column shows `--` (JSON `null`). A guest tagged
+    `no-watch` (`vm new --no-watch`) sends no journal: it is not looked
+    up and its column reads `not watched` (JSON `watched: false`,
+    `logs: null`). The three busiest
     units are shown, ties by name; lines without a unit read `(no unit)`
     (JSON `""`), and a journal with no lines in that minute reads
     `quiet`; JSON keeps every unit. The journal is a hint: when it cannot
@@ -2674,34 +2699,43 @@ instead, from the watchdog's history (below).
     the start time), at most 500, newest first; of those, the ones that
     overlap the window (a task without a start time is skipped; one
     still running lasts until now). When 500 were read, a warning line
-    says older ones may be missing (JSON `tasks_capped`). The text lists those that ran a
-    minute or longer, longest first, at most 5, each as `user, status
+    says older ones may be missing (JSON `tasks_capped`). The text lists
+    those that ran a minute or longer, longest first, at most 5, each as `user, status
     (or running), duration` (a failed one marked failure, one with
     warnings warning), and counts the rest on one line: "N under a
     minute ('artoo task ls')", or "N more (…)" when longer tasks were
     left out too; `none` when no task overlaps. JSON lists them all.
   - **Exits:** a malformed DURATION, one out of range, or `--since` with
-    `-i` exits 2 before anything is read; `-l` as above. No watchdog
-    exits 2, one stopped or with a silent agent 5. A failed query
-    ("reading Proxmox's metrics on <watchdog> failed: <first line of its
-    error>") or an answer that is not a successful vector exits 4; no
-    node series in the window ("<watchdog> holds no Proxmox metrics for
-    <node> in the last 1h; 'artoo watch status' checks the metric
-    server") exits 2.
-  - **Output:** Host (Window `last 1h, 16:18:32 to 17:18:32`; CPU peak of
-    the threads at its time, average and iowait; the 1-minute load's
-    peak), Sensors (temperatures not recorded), Tasks, then the table
+    `-i` exits 2 before anything is read; `-l` as above. The watchdog's
+    failures are fallback reasons, not exits: "no VM is tagged
+    role-watch", "several VMs carry role-watch (<a>, <b>)", "the
+    watchdog <name> is <status>", "the guest agent of the watchdog
+    <name> does not answer", "reading Proxmox's metrics on <name>
+    failed: <first line of its error>", "VictoriaMetrics on <name> sent
+    an unexpected answer", "<name> holds no Proxmox metrics for <node>
+    in the window ('artoo watch status' checks the metric server)". A
+    failed Proxmox API read (the VM list, tasks, the RRD) keeps the usual
+    exit 3/4.
+  - **Output:** Host (Window `last 1h, 16:18:32 to 17:18:32`; Source
+    "Proxmox's metric export on <watchdog>", with "; N guests not in it,
+    from Proxmox's RRD" when some were, or "Proxmox's RRD, one point per
+    1m: <reason>"; CPU peak of the threads at its time, average and
+    iowait; the 1-minute load's peak), Sensors (temperatures not recorded), Tasks, then the table
     GUEST, PEAK, AT, AVERAGE, BUSY, JOURNAL AT THE PEAK (on a narrow
     terminal AVERAGE drops first, then BUSY; BUSY reads `--` for none),
     or "No guest used CPU in the window." Times are
     `HH:MM:SS`, with the date when the window is over a day. JSON:
-    `node`, `watchdog`, `since_seconds`, `from`, `to` (Unix seconds),
+    `node`, `source` (`watchdog` or `proxmox_rrd`), `fallback` (the
+    reason, or null), `rrd_step_seconds` (null when no RRD was read),
+    `watchdog` (the VM whose agent was used, or null), `since_seconds`,
+    `from`, `to` (Unix seconds),
     `cpus`, `cpu` (`peak`, `peak_at`, `average`: fractions of the host's
     threads), `iowait`, `load_peak`, `tasks[]` (`handle`, `upid`,
     `user`, `start`, `end`, `status`: null while running),
     `tasks_capped`, `guests[]`
     (`vmid`, `guest`, `vcpus`, `peak`, `peak_at`, `average` in busy
-    threads, `busy_seconds`, `logs`: `[{unit, lines}]` or null). `meta`
+    threads, `busy_seconds`, `source`, `watched`, `logs`: `[{unit,
+    lines}]` or null). `meta`
     has `collected_at`, `since_seconds` and `cpu_unit`.
 
 ## 12. Architecture
@@ -2722,7 +2756,8 @@ src/
   exec.zig                mutation pipeline (§8.2) + step ledger
   exposure.zig            the §9.6 hard rule
   pve/ unifi/ cloudflare/ tailscale/   API clients and typed resources (§7, §10, §14, §17);
-                          pve/ also root SSH to the host (ssh.zig) and `host top`'s script and arithmetic (top.zig)
+                          pve/ also root SSH to the host (ssh.zig), `host top`'s script and arithmetic (top.zig)
+                          and Proxmox's RRD for `host top --since`'s fallback (rrd.zig)
   guest/                  crypt512, vendor data, images, names, apt, host keys, payload/
   edge/, watch/           files rendered for the edge VM (§9.7) and the watchdog (§9.9);
                           watch/ also `host top --since`'s queries and their answers (history.zig)

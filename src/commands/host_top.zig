@@ -18,6 +18,8 @@ const k = @import("node.zig");
 const watch = @import("watch.zig");
 const agent = @import("../pve/agent.zig");
 const history = @import("../watch/history.zig");
+const rrd = @import("../pve/rrd.zig");
+const vm_cmd = @import("vm.zig");
 const pve_task = @import("../pve/task.zig");
 const edge = @import("edge.zig");
 
@@ -71,8 +73,15 @@ pub const top = struct {
         \\to each guest's journal in the minute up to 20 s after its peak,
         \\which usually names the culprit. Proxmox records one point per guest
         \\per stats cycle (10 s), so a shorter burst shows averaged. The API
-        \\lists the tasks that ran in the window. Temperatures and the host's own processes
-        \\are not recorded: only a live run shows them.
+        \\lists the tasks that ran in the window. Temperatures and the host's
+        \\own processes are not recorded: only a live run shows them.
+        \\
+        \\Without a watchdog that answers (none, stopped, its agent silent,
+        \\no metrics for the window), it reads Proxmox's own history instead:
+        \\one point per minute up to a day, per 30 minutes beyond, so a short
+        \\burst shows smaller. The Source line says which was read and why; a
+        \\running guest missing from the export is read the same way. A guest
+        \\tagged no-watch sends no journal: its column reads "not watched".
     ;
     pub const flags = [_]cli.Flag{
         .{ .long = "limit", .short = 'l', .kind = .int, .metavar = "N", .default = "15", .help = "Rows of processes (of guests with --since), 1-100" },
@@ -338,6 +347,14 @@ const PastTask = struct {
     status: ?[]const u8,
 };
 
+/// Where a window's figures came from.
+const Source = enum {
+    /// Proxmox's metric export in the watchdog's VictoriaMetrics.
+    watchdog,
+    /// Proxmox's own round-robin history: coarser, but always there.
+    proxmox_rrd,
+};
+
 const PastGuest = struct {
     vmid: u32,
     guest: []const u8,
@@ -347,13 +364,23 @@ const PastGuest = struct {
     peak_at: ?i64,
     average: f64,
     busy_seconds: u64,
+    source: Source,
+    /// False for a guest tagged no-watch: it sends no journal.
+    watched: bool,
     /// Journal lines by unit around the peak; null when not read.
     logs: ?[]const history.Unit,
 };
 
 const PastView = struct {
     node: []const u8,
-    watchdog: []const u8,
+    source: Source,
+    /// Why Proxmox's RRD was read instead of the watchdog; null when the
+    /// watchdog answered.
+    fallback: ?[]const u8,
+    /// Seconds between Proxmox's RRD points, when they were read.
+    rrd_step_seconds: ?u64,
+    /// The watchdog whose agent was used (figures or journal); null when none.
+    watchdog: ?[]const u8,
     since_seconds: u64,
     from: i64,
     to: i64,
@@ -368,46 +395,71 @@ const PastView = struct {
     guests: []const PastGuest,
 };
 
+const Found = struct { g: history.Guest, source: Source };
+
 fn runHistory(ctx: *Context, limit: usize, seconds: u64) !void {
     const a = ctx.arena;
     var c = try pve.Client.open(ctx);
     defer c.deinit();
-    const w = try watch.watchVm(ctx, &c);
     const to = ctx.test_hooks.now orelse ctx.ui.now;
     const from = to - @as(i64, @intCast(seconds));
+    const all = try vms.list(&c);
     const recent = try task.listStarted(&c, task_limit, from - task_lead, to);
 
-    ctx.busy("reading the last {f} from {s}", .{ ui.values.duration(seconds), w.name });
-    const q = try history.query(a, c.node, seconds);
-    const r = try agent.exec(&c, w.vmid, &.{
-        "curl",             "-fsS",                                       "-G",               "--max-time",                                 "30", history.metrics_url,
-        "--data-urlencode", try std.fmt.allocPrint(a, "query={s}", .{q}), "--data-urlencode", try std.fmt.allocPrint(a, "time={d}", .{to}),
-    }, null, 60_000);
-    if (!r.ok()) return ctx.fail(error.Protocol, "reading Proxmox's metrics on {s} failed: {s}", .{ w.name, try k.clean(ctx, edge.firstLine(if (r.err.len > 0) r.err else r.out)) });
-    const m = history.parseMetrics(a, r.out, from, to) catch |err| switch (err) {
-        error.OutOfMemory => |e| return e,
-        error.Malformed => return ctx.fail(error.Protocol, "VictoriaMetrics on {s} sent an unexpected answer", .{w.name}),
-    };
-    if (m.host.peak == null)
-        return ctx.fail(error.NotFound, "{s} holds no Proxmox metrics for {s} in the last {f}; 'artoo watch status' checks the metric server", .{ w.name, try k.clean(ctx, c.node), ui.values.duration(seconds) });
-    const shown = m.guests[0..@min(m.guests.len, limit)];
+    // The watchdog when it can answer; otherwise Proxmox's own history,
+    // with the reason shown.
+    var why: ?[]const u8 = null;
+    const w = try usableWatchdog(ctx, all, &c, &why);
+    var m: ?history.Metrics = null;
+    if (w) |wd| {
+        ctx.busy("reading the last {f} from {s}", .{ ui.values.duration(seconds), wd.name });
+        m = try readExport(ctx, &c, wd, from, to, seconds, &why);
+    }
 
-    // The journal is a hint: without it the figures still stand.
+    var found: std.ArrayList(Found) = .empty;
+    var host: history.Host = .{};
+    var step: ?u64 = null;
+    const tf = rrd.Timeframe.of(seconds);
+    if (m) |got| {
+        host = got.host;
+        for (got.guests) |g| try found.append(a, .{ .g = g, .source = .watchdog });
+        // A running guest the export does not carry still has Proxmox's own.
+        for (all) |v| {
+            if (v.template or !v.running()) continue;
+            if (std.mem.findScalar(u32, got.seen, v.vmid) != null) continue;
+            const s = try guestRrd(&c, v, tf, from, to);
+            step = step orelse s.step;
+            if (s.g) |g| try found.append(a, .{ .g = g, .source = .proxmox_rrd });
+        }
+    } else {
+        ctx.busy("reading the last {f} from Proxmox's RRD", .{ui.values.duration(seconds)});
+        const node_max = try rrd.read(&c, null, tf, .MAX);
+        const node_avg = try rrd.read(&c, null, tf, .AVERAGE);
+        const s = rrd.summarize(node_max, node_avg, from, to, 1);
+        step = s.step;
+        host = .{ .cpus = s.maxcpu, .peak = s.peak, .peak_at = s.peak_at, .average = s.average, .iowait = s.iowait, .load_peak = s.load_peak };
+        for (all) |v| {
+            if (v.template or !v.running()) continue;
+            const gs = try guestRrd(&c, v, tf, from, to);
+            if (gs.g) |g| try found.append(a, .{ .g = g, .source = .proxmox_rrd });
+        }
+    }
+    std.sort.insertion(Found, found.items, {}, struct {
+        fn f(_: void, x: Found, y: Found) bool {
+            return history.busier({}, x.g, y.g);
+        }
+    }.f);
+    const shown = found.items[0..@min(found.items.len, limit)];
+
+    // The journal is a hint: without it the figures still stand. A guest
+    // tagged no-watch sends none, so it is not looked up.
     var logs: ?[]const history.Logs = null;
-    const input = try history.logsInput(a, shown);
-    if (input.len > 0) {
-        const each = std.mem.count(u8, input, "\n");
-        const budget: u64 = 30_000 + each * history.log_seconds_each * 1000;
-        const lr: ?agent.Result = agent.exec(&c, w.vmid, &.{ "sh", "-c", history.logs_script }, input, budget) catch |err| switch (err) {
-            error.OutOfMemory, error.Canceled => |e| return e,
-            else => blk: {
-                ctx.diag = null;
-                break :blk null;
-            },
-        };
-        if (lr) |res| if (res.ok()) {
-            logs = try history.parseLogs(a, res.out);
-        };
+    if (w) |wd| {
+        var asked: std.ArrayList(history.Guest) = .empty;
+        for (shown) |f| {
+            if (isWatched(all, f.g.vmid)) try asked.append(a, f.g);
+        }
+        logs = try readJournal(ctx, &c, wd, asked.items);
     }
 
     var tasks: std.ArrayList(PastTask) = .empty;
@@ -425,9 +477,10 @@ fn runHistory(ctx: *Context, limit: usize, seconds: u64) !void {
     }
 
     const guests = try a.alloc(PastGuest, shown.len);
-    for (shown, guests) |g, *out| {
+    for (shown, guests) |f, *out| {
+        const g = f.g;
         var units: ?[]const history.Unit = null;
-        if (logs) |all| for (all) |l| {
+        if (logs) |found_logs| for (found_logs) |l| {
             if (!std.mem.eql(u8, l.host, g.name)) continue;
             if (l.units) |us| {
                 const clean = try a.alloc(history.Unit, us.len);
@@ -444,20 +497,25 @@ fn runHistory(ctx: *Context, limit: usize, seconds: u64) !void {
             .peak_at = g.peak_at,
             .average = g.average,
             .busy_seconds = g.busy_seconds,
+            .source = f.source,
+            .watched = isWatched(all, g.vmid),
             .logs = units,
         };
     }
 
     const view: PastView = .{
         .node = try k.clean(ctx, c.node),
-        .watchdog = try k.clean(ctx, w.name),
+        .source = if (m != null) .watchdog else .proxmox_rrd,
+        .fallback = if (m == null) try k.clean(ctx, why orelse "the watchdog did not answer") else null,
+        .rrd_step_seconds = step,
+        .watchdog = if (w) |wd| try k.clean(ctx, wd.name) else null,
         .since_seconds = seconds,
         .from = from,
         .to = to,
-        .cpus = m.host.cpus,
-        .cpu = .{ .peak = m.host.peak, .peak_at = m.host.peak_at, .average = m.host.average },
-        .iowait = m.host.iowait,
-        .load_peak = m.host.load_peak,
+        .cpus = host.cpus,
+        .cpu = .{ .peak = host.peak, .peak_at = host.peak_at, .average = host.average },
+        .iowait = host.iowait,
+        .load_peak = host.load_peak,
         .tasks = tasks.items,
         .tasks_capped = recent.len >= task_limit,
         .guests = guests,
@@ -469,6 +527,112 @@ fn runHistory(ctx: *Context, limit: usize, seconds: u64) !void {
     });
     try k.header(ctx, &c);
     try renderHistory(ctx, view);
+}
+
+/// Whether the guest sends its journal (not tagged no-watch).
+fn isWatched(all: []const vms.Vm, vmid: u32) bool {
+    for (all) |v| if (v.vmid == vmid) return !watch.unwatched(v.tags);
+    return true;
+}
+
+/// The one running VM tagged role-watch whose agent answers, or null
+/// with `why` set.
+fn usableWatchdog(ctx: *Context, all: []const vms.Vm, c: *pve.Client, why: *?[]const u8) !?vms.Vm {
+    var found: ?vms.Vm = null;
+    for (all) |v| {
+        const r = vm_cmd.roleOf(v.tags) orelse continue;
+        if (!std.mem.eql(u8, r, watch.role) or v.template) continue;
+        if (found) |f| {
+            why.* = try std.fmt.allocPrint(ctx.arena, "several VMs carry role-{s} ({s}, {s})", .{ watch.role, f.name, v.name });
+            return null;
+        }
+        found = v;
+    }
+    const v = found orelse {
+        why.* = "no VM is tagged role-" ++ watch.role;
+        return null;
+    };
+    if (!v.running()) {
+        why.* = try std.fmt.allocPrint(ctx.arena, "the watchdog {s} is {s}", .{ v.name, v.status });
+        return null;
+    }
+    if (!try agent.ping(c, v.vmid)) {
+        why.* = try std.fmt.allocPrint(ctx.arena, "the guest agent of the watchdog {s} does not answer", .{v.name});
+        return null;
+    }
+    return v;
+}
+
+/// The window from the watchdog's VictoriaMetrics, or null with `why`
+/// set when it cannot give one.
+fn readExport(ctx: *Context, c: *pve.Client, w: vms.Vm, from: i64, to: i64, seconds: u64, why: *?[]const u8) !?history.Metrics {
+    const a = ctx.arena;
+    const q = try history.query(a, c.node, seconds);
+    const r = agent.exec(c, w.vmid, &.{
+        "curl",             "-fsS",                                       "-G",               "--max-time",                                 "30", history.metrics_url,
+        "--data-urlencode", try std.fmt.allocPrint(a, "query={s}", .{q}), "--data-urlencode", try std.fmt.allocPrint(a, "time={d}", .{to}),
+    }, null, 60_000) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        else => {
+            why.* = try std.fmt.allocPrint(a, "reading Proxmox's metrics on {s} failed: {s}", .{ w.name, ctx.diag orelse @errorName(err) });
+            ctx.diag = null;
+            return null;
+        },
+    };
+    if (!r.ok()) {
+        why.* = try std.fmt.allocPrint(a, "reading Proxmox's metrics on {s} failed: {s}", .{ w.name, edge.firstLine(if (r.err.len > 0) r.err else r.out) });
+        return null;
+    }
+    const m = history.parseMetrics(a, r.out, from, to) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        error.Malformed => {
+            why.* = try std.fmt.allocPrint(a, "VictoriaMetrics on {s} sent an unexpected answer", .{w.name});
+            return null;
+        },
+    };
+    if (m.host.peak == null) {
+        why.* = try std.fmt.allocPrint(a, "{s} holds no Proxmox metrics for {s} in the window ('artoo watch status' checks the metric server)", .{ w.name, c.node });
+        return null;
+    }
+    return m;
+}
+
+/// The journal's busiest units around each guest's peak; null when the
+/// watchdog could not read it.
+fn readJournal(ctx: *Context, c: *pve.Client, w: vms.Vm, guests: []const history.Guest) !?[]const history.Logs {
+    const input = try history.logsInput(ctx.arena, guests);
+    if (input.len == 0) return null;
+    const each = std.mem.count(u8, input, "\n");
+    const budget: u64 = 30_000 + each * history.log_seconds_each * 1000;
+    const r = agent.exec(c, w.vmid, &.{ "sh", "-c", history.logs_script }, input, budget) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        else => {
+            ctx.diag = null;
+            return null;
+        },
+    };
+    if (!r.ok()) return null;
+    return try history.parseLogs(ctx.arena, r.out);
+}
+
+/// One guest from Proxmox's RRD; `g` is null when it has no point in the
+/// window or never used CPU.
+fn guestRrd(c: *pve.Client, v: vms.Vm, tf: rrd.Timeframe, from: i64, to: i64) !struct { g: ?history.Guest, step: ?u64 } {
+    const max = try rrd.read(c, v.vmid, tf, .MAX);
+    const avg = try rrd.read(c, v.vmid, tf, .AVERAGE);
+    const s = rrd.summarize(max, avg, from, to, history.busy_share);
+    const peak = s.peak orelse return .{ .g = null, .step = s.step };
+    if (peak <= 0) return .{ .g = null, .step = s.step };
+    const n: f64 = @floatFromInt(s.maxcpu orelse 1);
+    return .{ .g = .{
+        .vmid = v.vmid,
+        .name = v.name,
+        .vcpus = s.maxcpu,
+        .peak = peak * n,
+        .peak_at = s.peak_at,
+        .average = (s.average orelse 0) * n,
+        .busy_seconds = s.busy_seconds,
+    }, .step = s.step };
 }
 
 /// `17:00:50` within a day's window, the full date beyond.
@@ -486,6 +650,23 @@ fn renderHistory(ctx: *Context, v: PastView) !void {
     try host.append(a, .{ .key = "Window", .value = try std.fmt.allocPrint(a, "last {f}, {s} to {s}", .{
         ui.values.duration(v.since_seconds), try moment(ctx, v.from, long), try moment(ctx, v.to, long),
     }) });
+    switch (v.source) {
+        .watchdog => {
+            var from_rrd: usize = 0;
+            for (v.guests) |g| {
+                if (g.source == .proxmox_rrd) from_rrd += 1;
+            }
+            try host.append(a, .{ .key = "Source", .value = if (from_rrd == 0)
+                try std.fmt.allocPrint(a, "Proxmox's metric export on {s}", .{v.watchdog orelse "--"})
+            else
+                try std.fmt.allocPrint(a, "Proxmox's metric export on {s}; {f} not in it, from Proxmox's RRD", .{ v.watchdog orelse "--", ui.values.count(from_rrd, "guest") }) });
+        },
+        .proxmox_rrd => try host.append(a, .{
+            .key = "Source",
+            .value = try std.fmt.allocPrint(a, "Proxmox's RRD, one point per {f}: {s}", .{ ui.values.duration(v.rrd_step_seconds), v.fallback orelse "--" }),
+            .role = .warn,
+        }),
+    }
     var cpu: std.ArrayList(u8) = .empty;
     try cpu.print(a, "peak {f}", .{ui.values.percent(v.cpu.peak)});
     if (v.cpus) |n| try cpu.print(a, " of {d} threads", .{n});
@@ -543,7 +724,7 @@ fn renderHistory(ctx: *Context, v: PastView) !void {
         cells[2] = .{ .text = try moment(ctx, g.peak_at, long) };
         cells[3] = .{ .text = try threadPercent(a, g.average) };
         cells[4] = if (g.busy_seconds > 0) .{ .text = try std.fmt.allocPrint(a, "{f}", .{ui.values.duration(g.busy_seconds)}) } else .{ .text = "--", .role = .muted };
-        cells[5] = try journal(a, g.logs);
+        cells[5] = if (g.watched) try journal(a, g.logs) else .{ .text = "not watched", .role = .muted };
         row.* = cells;
     }
     try ui.table.render(ctx.out, &ctx.ui, a, &.{
@@ -735,9 +916,12 @@ test "host top: no sensors, nothing busy" {
     }
 }
 
-const watch_list = "{\"data\":[{\"vmid\":202,\"name\":\"scarif\",\"status\":\"running\",\"tags\":\"artoo;role-watch\"},{\"vmid\":104,\"name\":\"dagobah\",\"status\":\"running\"},{\"vmid\":105,\"name\":\"naboo\",\"status\":\"running\"}]}";
+const watch_list = "{\"data\":[{\"vmid\":202,\"name\":\"scarif\",\"status\":\"running\",\"tags\":\"artoo;role-watch\"},{\"vmid\":104,\"name\":\"dagobah\",\"status\":\"running\",\"tags\":\"artoo\"},{\"vmid\":105,\"name\":\"naboo\",\"status\":\"running\",\"tags\":\"artoo;no-watch\"},{\"vmid\":9000,\"name\":\"ubuntu-2604\",\"status\":\"stopped\",\"template\":1}]}";
+const plain_list = "{\"data\":[{\"vmid\":104,\"name\":\"dagobah\",\"status\":\"running\",\"tags\":\"artoo\"},{\"vmid\":105,\"name\":\"naboo\",\"status\":\"stopped\",\"tags\":\"artoo\"}]}";
 const agent_pid = "{\"data\":{\"pid\":42}}";
 const agent_ping = "{\"data\":{\"result\":{}}}";
+const no_tasks = "{\"data\":[]}";
+const no_points = "{\"data\":[]}";
 /// A finished task from 1970 (outside any window) and one still running.
 const past_tasks = "{\"data\":[{\"upid\":\"UPID:pve:0006B482:00B442ED:6ACA1C3A:vzdump:104:root@pam:\",\"type\":\"vzdump\",\"id\":\"104\",\"user\":\"root@pam\",\"starttime\":1},{\"upid\":\"UPID:pve:0006B483:00B442EE:6ACA1C3B:qmstart:105:root@pam:\",\"type\":\"qmstart\",\"id\":\"105\",\"user\":\"root@pam\",\"starttime\":1,\"endtime\":2,\"status\":\"OK\"}]}";
 
@@ -745,15 +929,25 @@ fn agentOut(a: std.mem.Allocator, code: i64, out: []const u8) ![]const u8 {
     return std.json.Stringify.valueAlloc(a, .{ .data = .{ .exited = 1, .exitcode = code, .@"out-data" = out, .@"err-data" = "" } }, .{});
 }
 
-test "host top --since: the window from the watchdog, guests with their journal at the peak" {
+fn expectLines(out: []const u8, lines: []const []const u8) !void {
+    for (lines) |line| {
+        if (std.mem.find(u8, out, line) == null) {
+            std.debug.print("missing: {s}\n--- output:\n{s}\n", .{ line, out });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "host top --since: the window from the watchdog, a guest missing from it from the RRD, journal at the peak" {
     var g: testkit.Gateway = undefined;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     try g.init(&.{
-        .{ .respond = .{ .body = watch_list } },                                 .{ .respond = .{ .body = agent_ping } },
-        .{ .respond = .{ .body = past_tasks } },                                 .{ .respond = .{ .body = agent_pid } },
-        .{ .respond = .{ .body = try agentOut(a, 0, history.sample_metrics) } }, .{ .respond = .{ .body = agent_pid } },
+        .{ .respond = .{ .body = watch_list } },                                 .{ .respond = .{ .body = past_tasks } },
+        .{ .respond = .{ .body = agent_ping } },                                 .{ .respond = .{ .body = agent_pid } },
+        .{ .respond = .{ .body = try agentOut(a, 0, history.sample_metrics) } }, .{ .respond = .{ .body = rrd.sample_guest } },
+        .{ .respond = .{ .body = rrd.sample_guest } },                           .{ .respond = .{ .body = agent_pid } },
         .{ .respond = .{ .body = try agentOut(a, 0, history.sample_logs) } },
     });
     defer g.deinit();
@@ -761,15 +955,22 @@ test "host top --since: the window from the watchdog, guests with their journal 
     const root = cli.group("artoo", "t", &.{@import("host.zig").group});
 
     try testing.expectEqual(testkit.Exit.ok, g.h.run(&root, "host top --since 1h"));
-    try testing.expectEqualStrings("GET /api2/json/nodes/pve/tasks?limit=500&source=all&since=1795965000&until=1796055000 HTTP/1.1", g.request(2));
+    try testing.expectEqualStrings("GET /api2/json/nodes/pve/tasks?limit=500&source=all&since=1795965000&until=1796055000 HTTP/1.1", g.request(1));
     const q = g.body(3);
-    for ([_][]const u8{ "command=curl", "share_gt_over_time", "nodename", "3600s", "command=time%3D" }) |part|
+    for ([_][]const u8{ "command=curl", "share_gt_over_time", "tfirst_over_time", "nodename", "3600s", "command=time%3D1796055000" }) |part|
         try testing.expect(std.mem.find(u8, q, part) != null);
-    try testing.expect(std.mem.find(u8, g.body(5), "dagobah") != null);
-    try testing.expect(std.mem.find(u8, g.body(5), "1796054470") != null);
+    // scarif is running but not in the export: its own RRD.
+    try testing.expectEqualStrings("GET /api2/json/nodes/pve/qemu/202/rrddata?timeframe=hour&cf=MAX HTTP/1.1", g.request(5));
+    try testing.expectEqualStrings("GET /api2/json/nodes/pve/qemu/202/rrddata?timeframe=hour&cf=AVERAGE HTTP/1.1", g.request(6));
+    // naboo is tagged no-watch: no journal lookup.
+    try testing.expect(std.mem.find(u8, g.body(7), "dagobah") != null);
+    try testing.expect(std.mem.find(u8, g.body(7), "1796054470") != null);
+    try testing.expect(std.mem.find(u8, g.body(7), "scarif") != null);
+    try testing.expect(std.mem.find(u8, g.body(7), "naboo") == null);
     const out = g.h.stdout();
-    for ([_][]const u8{
+    try expectLines(out, &.{
         "  Window            last 1h, ",
+        "  Source            Proxmox's metric export on scarif; 1 guest not in it, from Proxmox's RRD\n",
         "  CPU               peak 6.9% of 32 threads at ",
         ", average 1.0%, iowait 0.1%\n",
         "  Load              peak 1.16 (1 min)\n",
@@ -779,38 +980,27 @@ test "host top --since: the window from the watchdog, guests with their journal 
         "GUEST          PEAK  AT        AVERAGE  BUSY  JOURNAL AT THE PEAK\n",
         "dagobah (104)  194%  ",
         "     4.0%   30s  worker.service 23, embedder.service 12, init.scope 3\n",
+        "scarif (202)    68%  ",
+        "      23%    --  --\n",
         "naboo (105)     10%  ",
-        "     4.0%    --  --\n",
-    }) |line| {
-        if (std.mem.find(u8, out, line) == null) {
-            std.debug.print("missing: {s}\n--- output:\n{s}\n", .{ line, out });
-            return error.TestUnexpectedResult;
-        }
-    }
+        "     4.0%    --  not watched\n",
+    });
     try testing.expect(std.mem.find(u8, out, "qmstart") == null);
-    try testing.expectEqual(@as(usize, 7), g.sent());
+    try testing.expect(std.mem.find(u8, out, "ubuntu-2604") == null);
+    try testing.expectEqual(@as(usize, 9), g.sent());
 }
 
-test "host top --since: refusals before anything is read; JSON; no metrics; journal unread" {
+test "host top --since: refusals before anything is read; JSON with an unread journal" {
     var g: testkit.Gateway = undefined;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const empty = "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[]}}";
     try g.init(&.{
-        // -o json, the journal query failing
-        .{ .respond = .{ .body = watch_list } },                                 .{ .respond = .{ .body = agent_ping } },
-        .{ .respond = .{ .body = "{\"data\":[]}" } },                            .{ .respond = .{ .body = agent_pid } },
-        .{ .respond = .{ .body = try agentOut(a, 0, history.sample_metrics) } }, .{ .respond = .{ .body = agent_pid } },
+        .{ .respond = .{ .body = watch_list } },                                 .{ .respond = .{ .body = no_tasks } },
+        .{ .respond = .{ .body = agent_ping } },                                 .{ .respond = .{ .body = agent_pid } },
+        .{ .respond = .{ .body = try agentOut(a, 0, history.sample_metrics) } }, .{ .respond = .{ .body = no_points } },
+        .{ .respond = .{ .body = no_points } },                                  .{ .respond = .{ .body = agent_pid } },
         .{ .respond = .{ .body = try agentOut(a, 1, "") } },
-        // no metrics for the node
-                            .{ .respond = .{ .body = watch_list } },
-        .{ .respond = .{ .body = agent_ping } },                                 .{ .respond = .{ .body = "{\"data\":[]}" } },
-        .{ .respond = .{ .body = agent_pid } },                                  .{ .respond = .{ .body = try agentOut(a, 0, empty) } },
-        // VictoriaMetrics refuses the query
-        .{ .respond = .{ .body = watch_list } },                                 .{ .respond = .{ .body = agent_ping } },
-        .{ .respond = .{ .body = "{\"data\":[]}" } },                            .{ .respond = .{ .body = agent_pid } },
-        .{ .respond = .{ .body = try agentOut(a, 22, "") } },
     });
     defer g.deinit();
     g.h.hooks.now = history.sample_to;
@@ -823,19 +1013,82 @@ test "host top --since: refusals before anything is read; JSON; no metrics; jour
     try testing.expectEqual(testkit.Exit.ok, g.h.run(&root, "host top --since 10m -l 1 -o json"));
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, g.h.stdout(), .{});
     const data = parsed.object.get("data").?.object;
+    try testing.expectEqualStrings("watchdog", data.get("source").?.string);
+    try testing.expect(data.get("fallback").? == .null);
     try testing.expectEqualStrings("scarif", data.get("watchdog").?.string);
     try testing.expectEqual(@as(i64, 600), data.get("since_seconds").?.integer);
     try testing.expectEqual(@as(i64, 32), data.get("cpus").?.integer);
     try testing.expectEqual(@as(f64, 0.069), data.get("cpu").?.object.get("peak").?.float);
+    try testing.expect(data.get("tasks_capped").? == .bool and !data.get("tasks_capped").?.bool);
     const guests = data.get("guests").?.array.items;
     try testing.expectEqual(@as(usize, 1), guests.len);
     try testing.expectEqualStrings("dagobah", guests[0].object.get("guest").?.string);
+    try testing.expectEqualStrings("watchdog", guests[0].object.get("source").?.string);
+    try testing.expect(guests[0].object.get("watched").?.bool);
     try testing.expectEqual(@as(i64, 5), guests[0].object.get("busy_seconds").?.integer);
     try testing.expect(guests[0].object.get("logs").? == .null);
     try testing.expectEqual(@as(i64, 600), parsed.object.get("meta").?.object.get("since_seconds").?.integer);
+}
 
-    try testing.expectEqual(testkit.Exit.usage, g.h.run(&root, "host top --since 1h"));
-    try testing.expect(std.mem.find(u8, g.h.stderr(), "scarif holds no Proxmox metrics for pve in the last 1h; 'artoo watch status' checks the metric server") != null);
-    try testing.expectEqual(testkit.Exit.network, g.h.run(&root, "host top --since 1h"));
-    try testing.expect(std.mem.find(u8, g.h.stderr(), "reading Proxmox's metrics on scarif failed") != null);
+test "host top --since: Proxmox's RRD when the watchdog has no metrics, fails, or does not exist" {
+    var g: testkit.Gateway = undefined;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const empty = "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[]}}";
+    try g.init(&.{
+        // the watchdog holds nothing for the node: RRD, the journal still read
+        .{ .respond = .{ .body = watch_list } },                              .{ .respond = .{ .body = no_tasks } },
+        .{ .respond = .{ .body = agent_ping } },                              .{ .respond = .{ .body = agent_pid } },
+        .{ .respond = .{ .body = try agentOut(a, 0, empty) } },               .{ .respond = .{ .body = rrd.sample_node } },
+        .{ .respond = .{ .body = rrd.sample_node } },                         .{ .respond = .{ .body = rrd.sample_guest } },
+        .{ .respond = .{ .body = rrd.sample_guest } },                        .{ .respond = .{ .body = no_points } },
+        .{ .respond = .{ .body = no_points } },                               .{ .respond = .{ .body = no_points } },
+        .{ .respond = .{ .body = no_points } },                               .{ .respond = .{ .body = agent_pid } },
+        .{ .respond = .{ .body = try agentOut(a, 0, history.sample_logs) } },
+        // its query fails
+        .{ .respond = .{ .body = watch_list } },
+        .{ .respond = .{ .body = no_tasks } },                                .{ .respond = .{ .body = agent_ping } },
+        .{ .respond = .{ .body = agent_pid } },                               .{ .respond = .{ .body = try agentOut(a, 7, "") } },
+        .{ .respond = .{ .body = rrd.sample_node } },                         .{ .respond = .{ .body = rrd.sample_node } },
+        .{ .respond = .{ .body = no_points } },                               .{ .respond = .{ .body = no_points } },
+        .{ .respond = .{ .body = no_points } },                               .{ .respond = .{ .body = no_points } },
+        .{ .respond = .{ .body = no_points } },                               .{ .respond = .{ .body = no_points } },
+        // no watchdog at all: one running guest, one stopped
+        .{ .respond = .{ .body = plain_list } },                              .{ .respond = .{ .body = no_tasks } },
+        .{ .respond = .{ .body = rrd.sample_node } },                         .{ .respond = .{ .body = rrd.sample_node } },
+        .{ .respond = .{ .body = rrd.sample_guest } },                        .{ .respond = .{ .body = rrd.sample_guest } },
+    });
+    defer g.deinit();
+    g.h.hooks.now = 1796054580;
+    const root = cli.group("artoo", "t", &.{@import("host.zig").group});
+
+    try testing.expectEqual(testkit.Exit.ok, g.h.run(&root, "host top --since 10m"));
+    try testing.expectEqualStrings("GET /api2/json/nodes/pve/rrddata?timeframe=hour&cf=MAX HTTP/1.1", g.request(5));
+    // Guests in VMID order, templates skipped.
+    try testing.expectEqualStrings("GET /api2/json/nodes/pve/qemu/104/rrddata?timeframe=hour&cf=AVERAGE HTTP/1.1", g.request(8));
+    try expectLines(g.h.stdout(), &.{
+        "  Source         Proxmox's RRD, one point per 1m: scarif holds no Proxmox metrics for pve in the window ('artoo watch status' checks the metric server)\n",
+        "  CPU            peak 2.9% of 32 threads at ",
+        "  Load           peak 0.88 (1 min)\n",
+        "dagobah (104)   68%  ",
+        "  worker.service 23, embedder.service 12, init.scope 3\n",
+    });
+    try testing.expect(std.mem.find(u8, g.h.stdout(), "naboo") == null);
+
+    try testing.expectEqual(testkit.Exit.ok, g.h.run(&root, "host top --since 10m -o json"));
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, g.h.stdout(), .{});
+    const data = parsed.object.get("data").?.object;
+    try testing.expectEqualStrings("proxmox_rrd", data.get("source").?.string);
+    try testing.expectEqual(@as(i64, 60), data.get("rrd_step_seconds").?.integer);
+    try testing.expect(std.mem.startsWith(u8, data.get("fallback").?.string, "reading Proxmox's metrics on scarif failed: "));
+    try testing.expectEqual(@as(usize, 0), data.get("guests").?.array.items.len);
+
+    try testing.expectEqual(testkit.Exit.ok, g.h.run(&root, "host top --since 10m"));
+    try expectLines(g.h.stdout(), &.{
+        "  Source         Proxmox's RRD, one point per 1m: no VM is tagged role-watch\n",
+        "dagobah (104)   68%  ",
+        "  --\n",
+    });
+    try testing.expectEqual(@as(usize, 34), g.sent());
 }
