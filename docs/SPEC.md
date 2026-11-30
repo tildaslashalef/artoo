@@ -759,8 +759,9 @@ state needs, and prints a step ledger:
    (`local:snippets/artoo-vendor-<first 12 hex of SHA-256>.yaml`), so a
    changed payload is a new file and existing guests never see a
    changed one; `template vendor` prints the exact
-   document. Proxmox's upload API does not accept snippets, so this one
-   file goes over root SSH (`pve.ssh_host`, `pve.ssh_identity`;
+   document. Proxmox's upload API does not accept snippets, so this
+   file goes over root SSH (`pve.ssh_host`, `pve.ssh_identity`; `host
+   top`'s read of the host is its other use, §11;
    BatchMode, strict host keys, fixed remote script, content on stdin).
    Written only if absent, never replaced; a present file is checked by
    its SHA-256.
@@ -2566,12 +2567,17 @@ instead, from the watchdog's history (below).
   crit, label) and fan speed (`/sys/class/hwmon`; no lm-sensors), each
   VM's kvm PID (`/var/run/qemu-server/<vmid>.pid`), then two samples,
   `-i` seconds apart, of `/proc/stat`'s `cpu` line and every process's
-  utime + stime from `/proc/<pid>/stat` (the command taken between the
-  first ` (` and the last `) `), and `end`. It changes nothing on the
-  host.
+  utime + stime from the first line of `/proc/<pid>/stat` (the shell's
+  `read`, so a newline in a command name cannot pass a second line off
+  as another process; the command taken between the first ` (` and the
+  last `) `), and `end`. A process with no CPU time at all is not
+  printed. An empty hwmon file reads as absent. It changes nothing on
+  the host.
 - **Exits:** `-l` or `-i` out of range exits 2 before anything is read.
   An SSH failure (ssh's 255) and a script that exits non-zero ("the
-  sampling script on Proxmox failed: <its first stderr line>") exit 4.
+  sampling script on Proxmox failed: <its first stderr line>") exit 4,
+  as does an answer over 1 MiB ("ssh to <host> failed to run, or the
+  sampling script printed more than 1 MiB").
   An answer without its version, a CPU count above 0, both samples (each
   with a full `cpu` line) or `end` is unreadable: exit 4.
 - **Through the API:** guest names (`/nodes/<node>/qemu`) and up to 50
@@ -2584,7 +2590,8 @@ instead, from the watchdog's history (below).
   (its PID in a pid file), named `guest (vmid)` (the VMID alone when the
   API does not list it), or every other process sharing a command name,
   the name cut at its first `/` so kernel workers group
-  (`kworker/3:1-events` → `kworker`), with their process count. Row CPU
+  (`kworker/3:1-events` → `kworker`), with their process count (of
+  processes that have used CPU). Row CPU
   is top's figure: 100% is one thread busy, shown with one decimal below
   10% and whole above. Ties are ordered by command name. A
   process seen only in the second sample counts in full; one whose
@@ -2627,13 +2634,20 @@ instead, from the watchdog's history (below).
     of `cpustat_avg1`; for each guest (`object="qemu"`,
     `nodename=<node>`) the peak, its time (`tmax_over_time`) and the
     average of `system_cpu`, the share of samples above half its vCPUs
-    (`share_gt_over_time(…, 0.5)`), and its vCPUs (`system_cpus`).
+    (`share_gt_over_time(…, 0.5)`), the span its samples cover, and its
+    vCPUs (`system_cpus`).
     Proxmox records one point per pvestatd cycle, so a shorter burst
     shows averaged into its point.
   - **Arithmetic:** a guest's figures are Proxmox's share of its vCPUs
     times their number: busy threads, as the live table (a 2-vCPU guest
     fully busy peaks at 200%). BUSY is the share above half its vCPUs
-    times the window. A guest is one VMID with one name (a renamed guest
+    times the span its samples cover (`tlast_over_time −
+    tfirst_over_time`, at most the window), so a guest made, or a
+    watchdog started, during the window is not credited with the rest;
+    AVERAGE is likewise over the samples present. A peak time more than
+    10 minutes outside the window, or any non-finite or out-of-range
+    figure, is dropped (shown `--`, JSON `null`), never trusted. A
+    guest is one VMID with one name (a renamed guest
     is two); without a `system_cpus` series it counts as 1 vCPU. Guests
     with no peak series or a peak of 0 (idle, templates) are left out;
     the rest are ordered by peak, then average, then VMID, and the first
@@ -2646,17 +2660,21 @@ instead, from the watchdog's history (below).
     Loki lines by systemd `unit` over the 60 s ending 20 s after its
     peak (`sum by (unit) (count_over_time({host="<guest>"}[60s]))`),
     each query limited to 5 s and the script to 30 s plus 5 s per guest.
-    A guest without a peak time, or whose name the script would skip
-    (also one over 63 characters), is not looked up. The three busiest
+    A guest without a peak time, or whose name the script would skip or
+    is over 63 characters (artoo checks both before feeding it), is not
+    looked up: its column shows `--` (JSON `null`). The three busiest
     units are shown, ties by name; lines without a unit read `(no unit)`
     (JSON `""`), and a journal with no lines in that minute reads
     `quiet`; JSON keeps every unit. The journal is a hint: when it cannot
     be read (the script fails or times out, or Loki's answer is not a
     successful vector) the column shows `--` (JSON `null`) and the
     command still succeeds.
-  - **Tasks:** of the node's 50 most recent tasks (`source=all`), those
-    that overlap the window (a task without a start time is skipped; one
-    still running lasts until now). The text lists those that ran a
+  - **Tasks:** the node's tasks (`source=all`) that started from a day
+    before the window to its end (`since`, `until`: Proxmox filters on
+    the start time), at most 500, newest first; of those, the ones that
+    overlap the window (a task without a start time is skipped; one
+    still running lasts until now). When 500 were read, a warning line
+    says older ones may be missing (JSON `tasks_capped`). The text lists those that ran a
     minute or longer, longest first, at most 5, each as `user, status
     (or running), duration` (a failed one marked failure, one with
     warnings warning), and counts the rest on one line: "N under a
@@ -2664,10 +2682,12 @@ instead, from the watchdog's history (below).
     left out too; `none` when no task overlaps. JSON lists them all.
   - **Exits:** a malformed DURATION, one out of range, or `--since` with
     `-i` exits 2 before anything is read; `-l` as above. No watchdog
-    exits 2, one stopped or with a silent agent 5. A failed query ("reading
-    Proxmox's metrics on <watchdog> failed") or an answer that is not a
-    successful vector exits 4; no node series in the window ("<watchdog>
-    holds no Proxmox metrics for <node> in the last 1h") exits 2.
+    exits 2, one stopped or with a silent agent 5. A failed query
+    ("reading Proxmox's metrics on <watchdog> failed: <first line of its
+    error>") or an answer that is not a successful vector exits 4; no
+    node series in the window ("<watchdog> holds no Proxmox metrics for
+    <node> in the last 1h; 'artoo watch status' checks the metric
+    server") exits 2.
   - **Output:** Host (Window `last 1h, 16:18:32 to 17:18:32`; CPU peak of
     the threads at its time, average and iowait; the 1-minute load's
     peak), Sensors (temperatures not recorded), Tasks, then the table
@@ -2678,7 +2698,8 @@ instead, from the watchdog's history (below).
     `node`, `watchdog`, `since_seconds`, `from`, `to` (Unix seconds),
     `cpus`, `cpu` (`peak`, `peak_at`, `average`: fractions of the host's
     threads), `iowait`, `load_peak`, `tasks[]` (`handle`, `upid`,
-    `user`, `start`, `end`, `status`: null while running), `guests[]`
+    `user`, `start`, `end`, `status`: null while running),
+    `tasks_capped`, `guests[]`
     (`vmid`, `guest`, `vcpus`, `peak`, `peak_at`, `average` in busy
     threads, `busy_seconds`, `logs`: `[{unit, lines}]` or null). `meta`
     has `collected_at`, `since_seconds` and `cpu_unit`.

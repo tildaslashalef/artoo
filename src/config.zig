@@ -39,9 +39,9 @@ pub const Config = struct {
         token_id: []const u8 = "artoo@pve!cli",
         ca_bundle: []const u8 = "~/.artoo/tls/rootCA.pem",
         timeout_seconds: u32 = 15,
-        /// Root SSH for the one thing the API cannot do: placing the
-        /// vendor snippet. An address: the host key is known
-        /// under it.
+        /// Root SSH for what the API cannot do: placing the vendor
+        /// snippet, and `host top`'s read of /proc and hwmon. An
+        /// address: the host key is known under it.
         ssh_host: []const u8 = "192.168.1.10",
         ssh_identity: []const u8 = "~/.ssh/id_ed25519",
     };
@@ -135,7 +135,7 @@ pub const keys = [_]Key{
     .{ .name = "pve.token_id", .help = "API token id (user@realm!name)", .check = .token_id },
     .{ .name = "pve.ca_bundle", .help = "CA bundle (PEM) for TLS verification", .check = .path },
     .{ .name = "pve.timeout_seconds", .help = "Per-request deadline", .check = .seconds },
-    .{ .name = "pve.ssh_host", .help = "Proxmox address for root SSH (vendor snippet)", .check = .hostname },
+    .{ .name = "pve.ssh_host", .help = "Proxmox address for root SSH (vendor snippet, host top)", .check = .hostname },
     .{ .name = "pve.ssh_identity", .help = "SSH private key for root on Proxmox", .check = .path },
     .{ .name = "unifi.endpoint", .help = "Integration API base URL", .check = .https_url },
     .{ .name = "unifi.site", .help = "Site internal reference", .check = .ident },

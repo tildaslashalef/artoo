@@ -66,6 +66,7 @@ pub fn query(a: Allocator, node: []const u8, seconds: u64) ![]const u8 {
         \\label_set(tmax_over_time(system_cpu{[q]s}),"stat","peak_at"),
         \\label_set(avg_over_time(system_cpu{[q]s}),"stat","avg"),
         \\label_set(share_gt_over_time(system_cpu{[q]s},{[busy]d}),"stat","busy"),
+        \\label_set(tlast_over_time(system_cpu{[q]s}) - tfirst_over_time(system_cpu{[q]s}),"stat","span"),
         \\label_set(last_over_time(system_cpus{[q]s}),"stat","vcpus"))
     , .{ .n = n, .q = q, .busy = busy_share });
 }
@@ -101,21 +102,33 @@ pub const Guest = struct {
     peak: f64 = 0,
     peak_at: ?i64 = null,
     average: f64 = 0,
-    /// Time above `busy_share` of its vCPUs.
+    /// Time above `busy_share` of its vCPUs: the share of its samples
+    /// above it times the span they cover (not the window: a guest made,
+    /// or a watchdog started, during the window covers less of it).
     busy_seconds: u64 = 0,
     /// Raw shares, scaled once `vcpus` is known.
     peak_share: ?f64 = null,
     average_share: ?f64 = null,
     busy_fraction: ?f64 = null,
+    span: ?f64 = null,
 };
 
 pub const Metrics = struct {
     host: Host,
     /// Busiest peak first; guests idle the whole window are left out.
     guests: []const Guest,
+    /// Every VMID with a series in the window, idle ones included.
+    seen: []const u32,
 };
 
-pub fn parseMetrics(a: Allocator, text: []const u8, seconds: u64) ParseError!Metrics {
+/// How far outside the window a reported time may lie (clock skew, the
+/// sample that closes the window) before it is dropped as nonsense.
+const time_slack = 600;
+
+/// The answer for the window `from`..`to` (Unix seconds). Numbers that
+/// cannot be right (a time outside the window, a non-finite figure) are
+/// dropped, never trusted.
+pub fn parseMetrics(a: Allocator, text: []const u8, from: i64, to: i64) ParseError!Metrics {
     const root = std.json.parseFromSliceLeaky(Value, a, text, .{}) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
         else => return error.Malformed,
@@ -140,7 +153,7 @@ pub fn parseMetrics(a: Allocator, text: []const u8, seconds: u64) ParseError!Met
         if (std.mem.eql(u8, object, "nodes")) {
             if (std.mem.eql(u8, stat, "cpus")) host.cpus = whole(u32, v);
             if (std.mem.eql(u8, stat, "peak")) host.peak = v;
-            if (std.mem.eql(u8, stat, "peak_at")) host.peak_at = whole(i64, v);
+            if (std.mem.eql(u8, stat, "peak_at")) host.peak_at = within(v, from, to);
             if (std.mem.eql(u8, stat, "avg")) host.average = v;
             if (std.mem.eql(u8, stat, "iowait")) host.iowait = v;
             if (std.mem.eql(u8, stat, "load")) host.load_peak = v;
@@ -157,10 +170,17 @@ pub fn parseMetrics(a: Allocator, text: []const u8, seconds: u64) ParseError!Met
         };
         if (std.mem.eql(u8, stat, "vcpus")) g.vcpus = whole(u32, v);
         if (std.mem.eql(u8, stat, "peak")) g.peak_share = v;
-        if (std.mem.eql(u8, stat, "peak_at")) g.peak_at = whole(i64, v);
+        if (std.mem.eql(u8, stat, "peak_at")) g.peak_at = within(v, from, to);
         if (std.mem.eql(u8, stat, "avg")) g.average_share = v;
         if (std.mem.eql(u8, stat, "busy")) g.busy_fraction = v;
+        if (std.mem.eql(u8, stat, "span")) g.span = v;
     }
+
+    var seen: std.ArrayList(u32) = .empty;
+    for (guests.items) |g| {
+        if (std.mem.findScalar(u32, seen.items, g.vmid) == null) try seen.append(a, g.vmid);
+    }
+    const window: f64 = @floatFromInt(@max(to - from, 0));
 
     var kept: std.ArrayList(Guest) = .empty;
     for (guests.items) |g| {
@@ -170,12 +190,17 @@ pub fn parseMetrics(a: Allocator, text: []const u8, seconds: u64) ParseError!Met
         const n: f64 = @floatFromInt(g.vcpus orelse 1);
         out.peak = share * n;
         out.average = (g.average_share orelse 0) * n;
+        if (!std.math.isFinite(out.peak) or !std.math.isFinite(out.average)) continue;
         const busy = std.math.clamp(g.busy_fraction orelse 0, 0, 1);
-        out.busy_seconds = @intFromFloat(@round(busy * @as(f64, @floatFromInt(seconds))));
+        const span = std.math.clamp(g.span orelse 0, 0, window);
+        out.busy_seconds = whole(u64, busy * span) orelse 0;
         try kept.append(a, out);
     }
     std.sort.insertion(Guest, kept.items, {}, busier);
-    return .{ .host = host, .guests = kept.items };
+    if (host.peak) |p| if (!std.math.isFinite(p)) {
+        host.peak = null;
+    };
+    return .{ .host = host, .guests = kept.items, .seen = seen.items };
 }
 
 fn busier(_: void, x: Guest, y: Guest) bool {
@@ -199,9 +224,19 @@ fn sample(s: Value) ?f64 {
     return if (std.math.isFinite(v)) v else null;
 }
 
+/// `v` rounded, when it fits `T`. The bound is exclusive: `maxInt` as a
+/// float rounds up to a power of two that does not fit.
 fn whole(comptime T: type, v: f64) ?T {
-    if (v < 0 or v > @as(f64, @floatFromInt(std.math.maxInt(T)))) return null;
-    return @intFromFloat(@round(v));
+    const r = @round(v);
+    if (!(r >= 0) or r >= @as(f64, @floatFromInt(std.math.maxInt(T)))) return null;
+    return @intFromFloat(r);
+}
+
+/// A reported time, when it lies in the window (give or take `time_slack`).
+fn within(v: f64, from: i64, to: i64) ?i64 {
+    const t = whole(i64, v) orelse return null;
+    if (t < from - time_slack or t > to + time_slack) return null;
+    return t;
 }
 
 // ---------------------------------------------------------------- logs
@@ -285,9 +320,9 @@ fn lokiUnits(a: Allocator, body: []const u8) !?[]const Unit {
         if (s != .object) continue;
         const metric = s.object.get("metric") orelse continue;
         if (metric != .object) continue;
-        const v = sample(s) orelse continue;
-        if (v < 1) continue;
-        try units.append(a, .{ .unit = label(metric, "unit") orelse "", .lines = @intFromFloat(@round(v)) });
+        const lines = whole(u64, sample(s) orelse continue) orelse continue;
+        if (lines == 0) continue;
+        try units.append(a, .{ .unit = label(metric, "unit") orelse "", .lines = lines });
     }
     std.sort.insertion(Unit, units.items, {}, struct {
         fn f(_: void, x: Unit, y: Unit) bool {
@@ -316,11 +351,13 @@ pub const sample_metrics =
     \\{"metric":{"host":"naboo","nodename":"pve","object":"qemu","stat":"peak_at","vmid":"105"},"value":[1796055000,"1796053000"]},
     \\{"metric":{"host":"naboo","nodename":"pve","object":"qemu","stat":"avg","vmid":"105"},"value":[1796055000,"0.02"]},
     \\{"metric":{"host":"naboo","nodename":"pve","object":"qemu","stat":"busy","vmid":"105"},"value":[1796055000,"0"]},
+    \\{"metric":{"host":"naboo","nodename":"pve","object":"qemu","stat":"span","vmid":"105"},"value":[1796055000,"3590"]},
     \\{"metric":{"__name__":"system_cpus","host":"naboo","nodename":"pve","object":"qemu","stat":"vcpus","vmid":"105"},"value":[1796055000,"2"]},
     \\{"metric":{"host":"dagobah","nodename":"pve","object":"qemu","stat":"peak","vmid":"104"},"value":[1796055000,"0.97"]},
     \\{"metric":{"host":"dagobah","nodename":"pve","object":"qemu","stat":"peak_at","vmid":"104"},"value":[1796055000,"1796054450"]},
     \\{"metric":{"host":"dagobah","nodename":"pve","object":"qemu","stat":"avg","vmid":"104"},"value":[1796055000,"0.02"]},
     \\{"metric":{"host":"dagobah","nodename":"pve","object":"qemu","stat":"busy","vmid":"104"},"value":[1796055000,"0.0083333"]},
+    \\{"metric":{"host":"dagobah","nodename":"pve","object":"qemu","stat":"span","vmid":"104"},"value":[1796055000,"3600"]},
     \\{"metric":{"__name__":"system_cpus","host":"dagobah","nodename":"pve","object":"qemu","stat":"vcpus","vmid":"104"},"value":[1796055000,"2"]},
     \\{"metric":{"host":"ubuntu-2604","nodename":"pve","object":"qemu","stat":"peak","vmid":"9000"},"value":[1796055000,"0"]},
     \\{"metric":{"host":"ubuntu-2604","nodename":"pve","object":"qemu","stat":"vcpus","vmid":"9000"},"value":[1796055000,"1"]},
@@ -328,6 +365,9 @@ pub const sample_metrics =
     \\{"metric":{"host":"Bad Name","nodename":"pve","object":"qemu","stat":"peak","vmid":"110"},"value":[1796055000,"NaN"]}
     \\]},"stats":{"seriesFetched":"60","executionTimeMsec":3}}
 ;
+
+/// The end of `sample_metrics`' window.
+pub const sample_to: i64 = 1796055000;
 
 /// The logs script's answer for dagobah and naboo; naboo's query failed.
 pub const sample_logs =
@@ -362,7 +402,7 @@ test "query: one union over the window, node escaped" {
 test "parseMetrics: host figures, guests in threads, busiest first, idle and broken series dropped" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const m = try parseMetrics(arena.allocator(), sample_metrics, 3600);
+    const m = try parseMetrics(arena.allocator(), sample_metrics, sample_to - 3600, sample_to);
     try testing.expectEqual(@as(?u32, 32), m.host.cpus);
     try testing.expectEqual(@as(?f64, 0.069), m.host.peak);
     try testing.expectEqual(@as(?i64, 1796054450), m.host.peak_at);
@@ -393,10 +433,41 @@ test "parseMetrics: a refused or unreadable answer is malformed; an empty one is
         "{\"status\":\"error\",\"errorType\":\"bad_data\",\"error\":\"unknown func\"}",
         "{\"status\":\"success\",\"data\":{}}",
         "{\"status\":\"success\",\"data\":{\"result\":[1]}}",
-    }) |bad| try testing.expectError(error.Malformed, parseMetrics(a, bad, 60));
-    const empty = try parseMetrics(a, "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[]}}", 60);
+    }) |bad| try testing.expectError(error.Malformed, parseMetrics(a, bad, sample_to - 60, sample_to));
+    const empty = try parseMetrics(a, "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[]}}", sample_to - 60, sample_to);
     try testing.expectEqual(@as(?f64, null), empty.host.peak);
     try testing.expectEqual(@as(usize, 0), empty.guests.len);
+}
+
+test "parseMetrics and parseLogs: hostile numbers are dropped, never trusted" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const m = try parseMetrics(a,
+        \\{"status":"success","data":{"result":[
+        \\{"metric":{"host":"pve","object":"nodes","stat":"peak"},"value":[0,"Inf"]},
+        \\{"metric":{"host":"pve","object":"nodes","stat":"peak_at"},"value":[0,"9223372036854775807"]},
+        \\{"metric":{"host":"pve","object":"nodes","stat":"cpus"},"value":[0,"1e30"]},
+        \\{"metric":{"host":"hoth","object":"qemu","stat":"peak","vmid":"106"},"value":[0,"1e308"]},
+        \\{"metric":{"host":"hoth","object":"qemu","stat":"vcpus","vmid":"106"},"value":[0,"4"]},
+        \\{"metric":{"host":"naboo","object":"qemu","stat":"peak","vmid":"105"},"value":[0,"0.5"]},
+        \\{"metric":{"host":"naboo","object":"qemu","stat":"peak_at","vmid":"105"},"value":[0,"1796000000000"]},
+        \\{"metric":{"host":"naboo","object":"qemu","stat":"busy","vmid":"105"},"value":[0,"7"]},
+        \\{"metric":{"host":"naboo","object":"qemu","stat":"span","vmid":"105"},"value":[0,"1e300"]}
+        \\]}}
+    , sample_to - 3600, sample_to);
+    try testing.expectEqual(@as(?f64, null), m.host.peak);
+    try testing.expectEqual(@as(?i64, null), m.host.peak_at);
+    try testing.expectEqual(@as(?u32, null), m.host.cpus);
+    try testing.expectEqual(@as(usize, 1), m.guests.len);
+    try testing.expectEqualStrings("naboo", m.guests[0].name);
+    try testing.expectEqual(@as(?i64, null), m.guests[0].peak_at);
+    try testing.expectEqual(@as(u64, 3600), m.guests[0].busy_seconds);
+    try testing.expectEqual(@as(usize, 2), m.seen.len);
+
+    const logs = try parseLogs(a, "logs hoth\n{\"status\":\"success\",\"data\":{\"result\":[{\"metric\":{\"unit\":\"a\"},\"value\":[0,\"1e20\"]},{\"metric\":{\"unit\":\"b\"},\"value\":[0,\"-3\"]},{\"metric\":{\"unit\":\"c\"},\"value\":[0,\"2\"]}]}}\n");
+    try testing.expectEqual(@as(usize, 1), logs[0].units.?.len);
+    try testing.expectEqualStrings("c", logs[0].units.?[0].unit);
 }
 
 test "logsInput: one line per guest the script accepts" {
