@@ -45,8 +45,9 @@ it for step 5 and paste it nowhere else.
 artoo also needs:
 
 - **Root SSH to the host** with your key (`~/.ssh/id_ed25519` by
-  default), for the one thing the API cannot do: placing the cloud-init
-  vendor snippet in `/var/lib/vz/snippets`. Host keys are checked
+  default), for what the API cannot do: placing the cloud-init vendor
+  snippet in `/var/lib/vz/snippets`, and reading the host's sensors and
+  processes for `artoo host top` (exit 4 without it). Host keys are checked
   strictly, so connect once by hand (`ssh root@192.168.1.10`) to record
   the host key in `~/.ssh/known_hosts`.
 - **The names of a default install**, which artoo uses as they are:

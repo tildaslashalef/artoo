@@ -122,7 +122,7 @@ artoo assumes this stack, and each piece is load-bearing:
 
 | You need | Used for |
 | --- | --- |
-| **Proxmox VE 9**, one node | guests, templates, storage; an API token for artoo and root SSH for one step |
+| **Proxmox VE 9**, one node | guests, templates, storage; an API token for artoo, and root SSH for the template snippet and `host top` |
 | **A UniFi gateway** with UniFi Network 10.6+ (Integration API) | DHCP reservations and DNS records for every guest; **`vm new` requires it** |
 | **Ubuntu 26.04** cloud image (pinned in artoo) | every guest and template |
 | **mkcert** (or your own CA) | trusted HTTPS to the Proxmox and UniFi APIs |

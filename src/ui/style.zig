@@ -85,6 +85,8 @@ pub const Glyphs = struct {
     mark: []const u8,
     dot: []const u8,
     rule: []const u8,
+    /// After a temperature.
+    celsius: []const u8,
 };
 
 pub const unicode: Glyphs = .{
@@ -104,6 +106,7 @@ pub const unicode: Glyphs = .{
     .mark = "◓",
     .dot = "·",
     .rule = "─",
+    .celsius = "°C",
 };
 
 pub const ascii: Glyphs = .{
@@ -123,6 +126,7 @@ pub const ascii: Glyphs = .{
     .mark = "artoo",
     .dot = "-",
     .rule = "-",
+    .celsius = " C",
 };
 
 pub const Status = enum {

@@ -1,9 +1,10 @@
-//! Root SSH to Proxmox for the one thing the API cannot do: placing the
-//! vendor snippet in `local:snippets`. BatchMode, strict
-//! host-key checking, the configured key only; the remote script is fixed
-//! and the snippet travels on stdin. An existing file is never replaced:
-//! names are content-addressed, so a file with the right name and other
-//! content is reported, not overwritten.
+//! Root SSH to Proxmox for what the API cannot do: placing the vendor
+//! snippet in `local:snippets`, and reading the host's sensors and
+//! processes (`host top`). BatchMode, strict host-key checking, the
+//! configured key only; every remote script is fixed. The snippet travels
+//! on stdin; an existing file is never replaced: names are
+//! content-addressed, so a file with the right name and other content is
+//! reported, not overwritten.
 
 const std = @import("std");
 const app = @import("../app.zig");
@@ -84,6 +85,26 @@ pub fn placeSnippet(ctx: *Context, s: vendor.Snippet) !Placement {
         return ctx.fail(error.Refused, "{s}/{s} exists on Proxmox with other content; it was not replaced (inspect it over SSH)", .{ vendor.snippets_dir, s.name });
     }
     return placement;
+}
+
+/// Run a fixed read-only script with `sh -s` (the script on stdin, so
+/// root's login shell does not matter); its stdout when it exits 0.
+/// `what` names the read in errors. Nothing it does changes the host.
+pub fn read(ctx: *Context, script: []const u8, what: []const u8) ![]const u8 {
+    const runner = ctx.test_hooks.runner orelse proc.Runner{};
+    const cmd = try argv(ctx, "sh -s");
+    const host = cmd[cmd.len - 2];
+    const r = runner.run(ctx.io, ctx.arena, cmd, script) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        error.NotFound => return ctx.fail(error.Network, "/usr/bin/ssh not found", .{}),
+        error.Failed => return ctx.fail(error.Network, "ssh to {s} failed to run", .{host}),
+    };
+    if (r.code == null or r.code.? != 0) {
+        const why = try firstLine(ctx, r.stderr);
+        if (r.code == 255) return ctx.fail(error.Network, "ssh to {s} failed: {s}", .{ host, why });
+        return ctx.fail(error.Network, "{s} on Proxmox failed: {s}", .{ what, why });
+    }
+    return r.stdout;
 }
 
 fn firstLine(ctx: *Context, text: []const u8) ![]const u8 {

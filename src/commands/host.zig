@@ -310,7 +310,7 @@ pub const health = struct {
     }
 };
 
-pub const group = cli.group("host", "The Proxmox node: versions, load and health (read-only)", &.{ cli.leaf(show), cli.leaf(health) });
+pub const group = cli.group("host", "The Proxmox node: versions, load, health and what keeps it busy (read-only)", &.{ cli.leaf(show), cli.leaf(health), cli.leaf(@import("host_top.zig").top) });
 
 // ---------------------------------------------------------------- tests
 
