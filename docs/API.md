@@ -222,6 +222,15 @@ Under `/proxy/network/v2/api/site/default/`:
   `cpustat_cpu` and `cpustat_wait` are shares of the node's threads
   (`cpustat_cpus`), while `cpustat_iowait` and the other per-mode
   `cpustat_*` series are counters (SPEC §9.9, §11).
+- **RRD history** (`rrddata`, `timeframe` `hour|day|week|…`, `cf`
+  `AVERAGE|MAX`; seen live on pve-manager 9.2.27): `hour` is 60 points
+  and `day` 1440, one minute apart; `week` is 336, 30 minutes apart. A
+  point is stamped with the end of its step (a 40 s burst from 17:00:40
+  shows in the 17:01 point). At the one-minute step MAX equals AVERAGE.
+  A guest's points carry `cpu` (share of `maxcpu`, its vCPUs), the
+  node's `cpu`, `iowait` (shares of `maxcpu`, its threads) and
+  `loadavg`; a step without data has no `cpu`. Tasks' `since`/`until`
+  filter on the start time (SPEC §11).
 - **Tasks:** `stopped` with `OK` or `WARNINGS: n` is success. The
   `errors=1` filter also returns tasks with warnings.
 - **Listing:** `/cluster/resources` is refreshed by pvestatd: a VM created

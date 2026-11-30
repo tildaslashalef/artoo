@@ -203,7 +203,8 @@ pub fn parseMetrics(a: Allocator, text: []const u8, from: i64, to: i64) ParseErr
     return .{ .host = host, .guests = kept.items, .seen = seen.items };
 }
 
-fn busier(_: void, x: Guest, y: Guest) bool {
+/// Busiest peak first, then average, then VMID.
+pub fn busier(_: void, x: Guest, y: Guest) bool {
     if (x.peak != y.peak) return x.peak > y.peak;
     if (x.average != y.average) return x.average > y.average;
     return x.vmid < y.vmid;

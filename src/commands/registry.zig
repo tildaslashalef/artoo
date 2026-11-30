@@ -65,6 +65,7 @@ test {
     _ = @import("host_top.zig");
     _ = @import("../pve/top.zig");
     _ = @import("../watch/history.zig");
+    _ = @import("../pve/rrd.zig");
     _ = @import("storage.zig");
     _ = @import("task.zig");
     _ = @import("vm.zig");
