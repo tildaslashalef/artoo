@@ -196,9 +196,11 @@ pub fn numberOf(x: Value) ?f64 {
 }
 
 pub fn int(v: Value, key: []const u8) ?i64 {
-    const f = num(v, key) orelse return null;
-    if (!std.math.isFinite(f)) return null;
-    return @intFromFloat(@trunc(f));
+    const f = @trunc(num(v, key) orelse return null);
+    // The bounds as floats are ±2^63; 2^63 itself does not fit.
+    const limit: f64 = @floatFromInt(std.math.maxInt(i64));
+    if (!(f >= -limit and f < limit)) return null;
+    return @intFromFloat(f);
 }
 
 pub fn uint(v: Value, key: []const u8) ?u64 {
@@ -259,4 +261,15 @@ test "number-tolerant accessors" {
     try testing.expect(flag(v, "template"));
     try testing.expect(num(v, "absent") == null);
     try testing.expectEqualStrings("x", str(v, "name").?);
+}
+
+test "int: values that do not fit an i64 are absent, not a panic" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const v = try std.json.parseFromSliceLeaky(Value, arena.allocator(), "{\"a\":1e30,\"b\":-1e30,\"c\":9223372036854775807,\"d\":42.9,\"e\":\"nan\"}", .{});
+    try testing.expectEqual(@as(?i64, null), int(v, "a"));
+    try testing.expectEqual(@as(?i64, null), int(v, "b"));
+    try testing.expectEqual(@as(?i64, null), int(v, "c"));
+    try testing.expectEqual(@as(?i64, 42), int(v, "d"));
+    try testing.expectEqual(@as(?i64, null), int(v, "e"));
 }

@@ -19,6 +19,10 @@ pub const metrics_url = "http://localhost:8428/api/v1/query";
 /// A guest counts as busy while above this share of its vCPUs.
 pub const busy_share = 0.5;
 
+/// Seconds between Proxmox's exported points (pvestatd's cycle): one busy
+/// sample stands for this long.
+pub const export_step = 10;
+
 /// A guest's journal is counted over `log_window` seconds ending
 /// `log_after` seconds after its peak sample (a sample closes the cycle
 /// before it).
@@ -60,13 +64,13 @@ pub fn query(a: Allocator, node: []const u8, seconds: u64) ![]const u8 {
         \\label_set(max_over_time(cpustat_cpu{[n]s}),"stat","peak"),
         \\label_set(tmax_over_time(cpustat_cpu{[n]s}),"stat","peak_at"),
         \\label_set(avg_over_time(cpustat_cpu{[n]s}),"stat","avg"),
+        \\label_set(tfirst_over_time(cpustat_cpu{[n]s}),"stat","first"),
         \\label_set(avg_over_time(cpustat_wait{[n]s}),"stat","iowait"),
         \\label_set(max_over_time(cpustat_avg1{[n]s}),"stat","load"),
         \\label_set(max_over_time(system_cpu{[q]s}),"stat","peak"),
         \\label_set(tmax_over_time(system_cpu{[q]s}),"stat","peak_at"),
         \\label_set(avg_over_time(system_cpu{[q]s}),"stat","avg"),
-        \\label_set(share_gt_over_time(system_cpu{[q]s},{[busy]d}),"stat","busy"),
-        \\label_set(tlast_over_time(system_cpu{[q]s}) - tfirst_over_time(system_cpu{[q]s}),"stat","span"),
+        \\label_set(count_gt_over_time(system_cpu{[q]s},{[busy]d}),"stat","busy"),
         \\label_set(last_over_time(system_cpus{[q]s}),"stat","vcpus"))
     , .{ .n = n, .q = q, .busy = busy_share });
 }
@@ -91,6 +95,8 @@ pub const Host = struct {
     average: ?f64 = null,
     iowait: ?f64 = null,
     load_peak: ?f64 = null,
+    /// The first node sample in the window: how much of it the export covers.
+    first: ?i64 = null,
 };
 
 /// A guest over the window, in busy threads (1 = one thread), as top
@@ -102,15 +108,13 @@ pub const Guest = struct {
     peak: f64 = 0,
     peak_at: ?i64 = null,
     average: f64 = 0,
-    /// Time above `busy_share` of its vCPUs: the share of its samples
-    /// above it times the span they cover (not the window: a guest made,
-    /// or a watchdog started, during the window covers less of it).
+    /// Time above `busy_share` of its vCPUs: its samples above it times
+    /// `export_step`, so a gap in the export counts as nothing.
     busy_seconds: u64 = 0,
     /// Raw shares, scaled once `vcpus` is known.
     peak_share: ?f64 = null,
     average_share: ?f64 = null,
-    busy_fraction: ?f64 = null,
-    span: ?f64 = null,
+    busy_samples: ?f64 = null,
 };
 
 pub const Metrics = struct {
@@ -157,6 +161,7 @@ pub fn parseMetrics(a: Allocator, text: []const u8, from: i64, to: i64) ParseErr
             if (std.mem.eql(u8, stat, "avg")) host.average = v;
             if (std.mem.eql(u8, stat, "iowait")) host.iowait = v;
             if (std.mem.eql(u8, stat, "load")) host.load_peak = v;
+            if (std.mem.eql(u8, stat, "first")) host.first = within(v, from, to);
             continue;
         }
         if (!std.mem.eql(u8, object, "qemu")) continue;
@@ -172,8 +177,7 @@ pub fn parseMetrics(a: Allocator, text: []const u8, from: i64, to: i64) ParseErr
         if (std.mem.eql(u8, stat, "peak")) g.peak_share = v;
         if (std.mem.eql(u8, stat, "peak_at")) g.peak_at = within(v, from, to);
         if (std.mem.eql(u8, stat, "avg")) g.average_share = v;
-        if (std.mem.eql(u8, stat, "busy")) g.busy_fraction = v;
-        if (std.mem.eql(u8, stat, "span")) g.span = v;
+        if (std.mem.eql(u8, stat, "busy")) g.busy_samples = v;
     }
 
     var seen: std.ArrayList(u32) = .empty;
@@ -191,9 +195,8 @@ pub fn parseMetrics(a: Allocator, text: []const u8, from: i64, to: i64) ParseErr
         out.peak = share * n;
         out.average = (g.average_share orelse 0) * n;
         if (!std.math.isFinite(out.peak) or !std.math.isFinite(out.average)) continue;
-        const busy = std.math.clamp(g.busy_fraction orelse 0, 0, 1);
-        const span = std.math.clamp(g.span orelse 0, 0, window);
-        out.busy_seconds = whole(u64, busy * span) orelse 0;
+        const busy = (whole(u64, g.busy_samples orelse 0) orelse 0) *| export_step;
+        out.busy_seconds = @min(busy, whole(u64, window) orelse 0);
         try kept.append(a, out);
     }
     std.sort.insertion(Guest, kept.items, {}, busier);
@@ -346,19 +349,18 @@ pub const sample_metrics =
     \\{"metric":{"host":"pve","object":"nodes","stat":"peak"},"value":[1796055000,"0.069"]},
     \\{"metric":{"host":"pve","object":"nodes","stat":"peak_at"},"value":[1796055000,"1796054450"]},
     \\{"metric":{"host":"pve","object":"nodes","stat":"avg"},"value":[1796055000,"0.01"]},
+    \\{"metric":{"host":"pve","object":"nodes","stat":"first"},"value":[1796055000,"1796051410"]},
     \\{"metric":{"host":"pve","object":"nodes","stat":"iowait"},"value":[1796055000,"0.001"]},
     \\{"metric":{"__name__":"cpustat_avg1","host":"pve","object":"nodes","stat":"load"},"value":[1796055000,"1.16"]},
     \\{"metric":{"host":"naboo","nodename":"pve","object":"qemu","stat":"peak","vmid":"105"},"value":[1796055000,"0.05"]},
     \\{"metric":{"host":"naboo","nodename":"pve","object":"qemu","stat":"peak_at","vmid":"105"},"value":[1796055000,"1796053000"]},
     \\{"metric":{"host":"naboo","nodename":"pve","object":"qemu","stat":"avg","vmid":"105"},"value":[1796055000,"0.02"]},
     \\{"metric":{"host":"naboo","nodename":"pve","object":"qemu","stat":"busy","vmid":"105"},"value":[1796055000,"0"]},
-    \\{"metric":{"host":"naboo","nodename":"pve","object":"qemu","stat":"span","vmid":"105"},"value":[1796055000,"3590"]},
     \\{"metric":{"__name__":"system_cpus","host":"naboo","nodename":"pve","object":"qemu","stat":"vcpus","vmid":"105"},"value":[1796055000,"2"]},
     \\{"metric":{"host":"dagobah","nodename":"pve","object":"qemu","stat":"peak","vmid":"104"},"value":[1796055000,"0.97"]},
     \\{"metric":{"host":"dagobah","nodename":"pve","object":"qemu","stat":"peak_at","vmid":"104"},"value":[1796055000,"1796054450"]},
     \\{"metric":{"host":"dagobah","nodename":"pve","object":"qemu","stat":"avg","vmid":"104"},"value":[1796055000,"0.02"]},
-    \\{"metric":{"host":"dagobah","nodename":"pve","object":"qemu","stat":"busy","vmid":"104"},"value":[1796055000,"0.0083333"]},
-    \\{"metric":{"host":"dagobah","nodename":"pve","object":"qemu","stat":"span","vmid":"104"},"value":[1796055000,"3600"]},
+    \\{"metric":{"host":"dagobah","nodename":"pve","object":"qemu","stat":"busy","vmid":"104"},"value":[1796055000,"3"]},
     \\{"metric":{"__name__":"system_cpus","host":"dagobah","nodename":"pve","object":"qemu","stat":"vcpus","vmid":"104"},"value":[1796055000,"2"]},
     \\{"metric":{"host":"ubuntu-2604","nodename":"pve","object":"qemu","stat":"peak","vmid":"9000"},"value":[1796055000,"0"]},
     \\{"metric":{"host":"ubuntu-2604","nodename":"pve","object":"qemu","stat":"vcpus","vmid":"9000"},"value":[1796055000,"1"]},
@@ -393,7 +395,8 @@ test "query: one union over the window, node escaped" {
     defer arena.deinit();
     const q = try query(arena.allocator(), "pve", 3600);
     try testing.expect(std.mem.startsWith(u8, q, "union(label_set(last_over_time(cpustat_cpus{object=\"nodes\",host=\"pve\"}[3600s]),\"stat\",\"cpus\"),\n"));
-    try testing.expect(std.mem.find(u8, q, "label_set(share_gt_over_time(system_cpu{object=\"qemu\",nodename=\"pve\"}[3600s],0.5),\"stat\",\"busy\")") != null);
+    try testing.expect(std.mem.find(u8, q, "label_set(count_gt_over_time(system_cpu{object=\"qemu\",nodename=\"pve\"}[3600s],0.5),\"stat\",\"busy\")") != null);
+    try testing.expect(std.mem.find(u8, q, "label_set(tfirst_over_time(cpustat_cpu{object=\"nodes\",host=\"pve\"}[3600s]),\"stat\",\"first\")") != null);
     try testing.expect(std.mem.endsWith(u8, q, "label_set(last_over_time(system_cpus{object=\"qemu\",nodename=\"pve\"}[3600s]),\"stat\",\"vcpus\"))"));
     for (q) |ch| try testing.expect(ch < 0x80);
     const odd = try query(arena.allocator(), "p\"v\\e", 60);
@@ -453,8 +456,7 @@ test "parseMetrics and parseLogs: hostile numbers are dropped, never trusted" {
         \\{"metric":{"host":"hoth","object":"qemu","stat":"vcpus","vmid":"106"},"value":[0,"4"]},
         \\{"metric":{"host":"naboo","object":"qemu","stat":"peak","vmid":"105"},"value":[0,"0.5"]},
         \\{"metric":{"host":"naboo","object":"qemu","stat":"peak_at","vmid":"105"},"value":[0,"1796000000000"]},
-        \\{"metric":{"host":"naboo","object":"qemu","stat":"busy","vmid":"105"},"value":[0,"7"]},
-        \\{"metric":{"host":"naboo","object":"qemu","stat":"span","vmid":"105"},"value":[0,"1e300"]}
+        \\{"metric":{"host":"naboo","object":"qemu","stat":"busy","vmid":"105"},"value":[0,"1e300"]}
         \\]}}
     , sample_to - 3600, sample_to);
     try testing.expectEqual(@as(?f64, null), m.host.peak);
@@ -463,7 +465,7 @@ test "parseMetrics and parseLogs: hostile numbers are dropped, never trusted" {
     try testing.expectEqual(@as(usize, 1), m.guests.len);
     try testing.expectEqualStrings("naboo", m.guests[0].name);
     try testing.expectEqual(@as(?i64, null), m.guests[0].peak_at);
-    try testing.expectEqual(@as(u64, 3600), m.guests[0].busy_seconds);
+    try testing.expectEqual(@as(u64, 0), m.guests[0].busy_seconds);
     try testing.expectEqual(@as(usize, 2), m.seen.len);
 
     const logs = try parseLogs(a, "logs hoth\n{\"status\":\"success\",\"data\":{\"result\":[{\"metric\":{\"unit\":\"a\"},\"value\":[0,\"1e20\"]},{\"metric\":{\"unit\":\"b\"},\"value\":[0,\"-3\"]},{\"metric\":{\"unit\":\"c\"},\"value\":[0,\"2\"]}]}}\n");

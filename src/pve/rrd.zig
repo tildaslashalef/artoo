@@ -14,6 +14,15 @@ pub const Timeframe = enum {
     day,
     week,
 
+    /// The spacing Proxmox keeps for it, used when the points do not
+    /// show it (fewer than two).
+    pub fn nominal(tf: Timeframe) u64 {
+        return switch (tf) {
+            .hour, .day => 60,
+            .week => 1800,
+        };
+    }
+
     /// The shortest timeframe that holds a window of `seconds`.
     pub fn of(seconds: u64) Timeframe {
         if (seconds <= 3600) return .hour;
@@ -77,10 +86,11 @@ pub const Summary = struct {
 };
 
 /// Points whose step ends in `from`..`to` count (`to` plus one step, so
-/// the step that holds the window's end is in).
-pub fn summarize(max: []const Point, avg: []const Point, from: i64, to: i64, busy: f64) Summary {
+/// the step that holds the window's end is in). `nominal` is the step
+/// when the points do not show one.
+pub fn summarize(max: []const Point, avg: []const Point, from: i64, to: i64, busy: f64, nominal: u64) Summary {
     var s: Summary = .{};
-    s.step = step(avg) orelse step(max);
+    s.step = step(avg) orelse step(max) orelse nominal;
     const end = to +| @as(i64, @intCast(@min(s.step orelse 0, 86400)));
     for (max) |p| {
         if (p.time <= from or p.time > end) continue;
@@ -107,12 +117,9 @@ pub fn summarize(max: []const Point, avg: []const Point, from: i64, to: i64, bus
         if (p.cpu > busy) over += 1;
         if (s.maxcpu == null) s.maxcpu = p.maxcpu;
     }
-    if (n > 0) s.average = sum / @as(f64, @floatFromInt(n));
-    if (n_io > 0) s.iowait = io / @as(f64, @floatFromInt(n_io));
+    if (n > 0) s.average = finite(sum / @as(f64, @floatFromInt(n)));
+    if (n_io > 0) s.iowait = finite(io / @as(f64, @floatFromInt(n_io)));
     if (s.step) |st| s.busy_seconds = over *| st;
-    if (s.average) |v| if (!std.math.isFinite(v)) {
-        s.average = null;
-    };
     return s;
 }
 
@@ -194,7 +201,7 @@ test "summarize: peak and its step, average, busy steps, the window's edges" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const p = try points(arena.allocator(), sample_guest);
-    const s = summarize(p, p, 1796054280, 1796054580, 0.3);
+    const s = summarize(p, p, 1796054280, 1796054580, 0.3, 60);
     try testing.expectEqual(@as(?f64, 0.341), s.peak);
     try testing.expectEqual(@as(?i64, 1796054460), s.peak_at);
     try testing.expectEqual(@as(?u64, 60), s.step);
@@ -202,14 +209,41 @@ test "summarize: peak and its step, average, busy steps, the window's edges" {
     try testing.expectEqual(@as(?u32, 2), s.maxcpu);
     // The step ending at `from` lies before the window; the one after `to` holds its end.
     try testing.expectApproxEqAbs(@as(f64, (0.022 + 0.022 + 0.341 + 0.245 + 0.023) / 5.0), s.average.?, 1e-12);
-    const none = summarize(&.{}, &.{}, 0, 60, 0.5);
+    const none = summarize(&.{}, &.{}, 0, 60, 0.5, 60);
     try testing.expectEqual(@as(?f64, null), none.peak);
     try testing.expectEqual(@as(u64, 0), none.busy_seconds);
+    try testing.expectEqual(@as(?u64, 60), none.step);
 
     const n = try points(arena.allocator(), sample_node);
-    const h = summarize(n, n, 1796054340, 1796054520, 0.5);
+    const h = summarize(n, n, 1796054340, 1796054520, 0.5, 60);
     try testing.expectEqual(@as(?f64, 0.0287), h.peak);
     try testing.expectEqual(@as(?f64, 0.88), h.load_peak);
     try testing.expectEqual(@as(?u32, 32), h.maxcpu);
     try testing.expect(h.iowait != null);
+}
+
+test "summarize: MAX and AVERAGE apart, a 30-minute step, one point, sums that overflow" {
+    const max = [_]Point{
+        .{ .time = 1800, .cpu = 0.2, .maxcpu = 4 },
+        .{ .time = 3600, .cpu = 0.9, .maxcpu = 4 },
+        .{ .time = 5400, .cpu = 0.3, .maxcpu = 4 },
+    };
+    const avg = [_]Point{
+        .{ .time = 1800, .cpu = 0.1, .iowait = 1e308 },
+        .{ .time = 3600, .cpu = 0.6, .iowait = 1e308 },
+        .{ .time = 5400, .cpu = 0.2 },
+    };
+    const s = summarize(&max, &avg, 0, 5400, 0.5, Timeframe.week.nominal());
+    try testing.expectEqual(@as(?u64, 1800), s.step);
+    try testing.expectEqual(@as(?f64, 0.9), s.peak);
+    try testing.expectEqual(@as(?i64, 3600), s.peak_at);
+    try testing.expectApproxEqAbs(@as(f64, 0.3), s.average.?, 1e-12);
+    try testing.expectEqual(@as(u64, 1800), s.busy_seconds);
+    try testing.expectEqual(@as(?u32, 4), s.maxcpu);
+    try testing.expectEqual(@as(?f64, null), s.iowait);
+
+    const one = [_]Point{.{ .time = 120, .cpu = 0.8, .maxcpu = 2 }};
+    const o = summarize(&one, &one, 0, 120, 0.5, Timeframe.hour.nominal());
+    try testing.expectEqual(@as(?u64, 60), o.step);
+    try testing.expectEqual(@as(u64, 60), o.busy_seconds);
 }
