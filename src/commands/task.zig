@@ -34,12 +34,22 @@ pub const Filter = enum { all, running, failed };
 
 /// Recent tasks on the node, newest first.
 pub fn list(c: *pve.Client, limit: u32, filter: Filter) ![]Task {
-    const ctx = c.ctx;
     const path = try c.nodePath("/tasks?limit={d}&source={s}{s}", .{
         limit,
         if (filter == .running) "active" else "all",
         if (filter == .failed) "&errors=1" else "",
     });
+    return collect(c, path);
+}
+
+/// Tasks (running or finished) that started between `since` and `until`
+/// (Unix seconds), newest first, at most `limit`.
+pub fn listStarted(c: *pve.Client, limit: u32, since: i64, until: i64) ![]Task {
+    return collect(c, try c.nodePath("/tasks?limit={d}&source=all&since={d}&until={d}", .{ limit, @max(since, 0), @max(until, 0) }));
+}
+
+fn collect(c: *pve.Client, path: []const u8) ![]Task {
+    const ctx = c.ctx;
     var out: std.ArrayList(Task) = .empty;
     for (pve.items(try c.get(path))) |t| {
         const upid = pve.str(t, "upid") orelse continue;

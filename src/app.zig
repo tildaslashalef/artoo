@@ -65,6 +65,9 @@ pub const Context = struct {
         /// A fixed password and salt for `vm password --reset`, so a test
         /// can answer with the exact shadow hash.
         guest_password: ?struct { password: []const u8, salt: []const u8 } = null,
+        /// A fixed end for `host top --since`'s window (Unix seconds), so
+        /// recorded times in a fixture stay inside it.
+        now: ?i64 = null,
     };
 
     pub const Update = struct {

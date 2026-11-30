@@ -27,21 +27,28 @@ pub fn script(arena: Allocator, interval: u8) ![]const u8 {
         \\for d in /sys/class/hwmon/hwmon*; do
         \\  [ -d "$d" ] || continue
         \\  h=${{d##*/}}
-        \\  n=$(cat "$d/name" 2>/dev/null) || n=unknown
+        \\  n=$(cat "$d/name" 2>/dev/null) || n=
+        \\  [ -n "$n" ] || n=unknown
         \\  for t in "$d"/temp*_input; do
         \\    [ -r "$t" ] || continue
         \\    v=$(cat "$t" 2>/dev/null) || continue
+        \\    [ -n "$v" ] || continue
         \\    b=${{t%_input}}
-        \\    x=$(cat "${{b}}_max" 2>/dev/null) || x=-
-        \\    c=$(cat "${{b}}_crit" 2>/dev/null) || c=-
-        \\    l=$(cat "${{b}}_label" 2>/dev/null) || l=${{b##*/}}
+        \\    x=$(cat "${{b}}_max" 2>/dev/null) || x=
+        \\    [ -n "$x" ] || x=-
+        \\    c=$(cat "${{b}}_crit" 2>/dev/null) || c=
+        \\    [ -n "$c" ] || c=-
+        \\    l=$(cat "${{b}}_label" 2>/dev/null) || l=
+        \\    [ -n "$l" ] || l=${{b##*/}}
         \\    echo "temp $h $n $v $x $c $l"
         \\  done
         \\  for f in "$d"/fan*_input; do
         \\    [ -r "$f" ] || continue
         \\    v=$(cat "$f" 2>/dev/null) || continue
+        \\    [ -n "$v" ] || continue
         \\    b=${{f%_input}}
-        \\    l=$(cat "${{b}}_label" 2>/dev/null) || l=${{b##*/}}
+        \\    l=$(cat "${{b}}_label" 2>/dev/null) || l=
+        \\    [ -n "$l" ] || l=${{b##*/}}
         \\    echo "fan $h $n $v $l"
         \\  done
         \\done
@@ -54,7 +61,7 @@ pub fn script(arena: Allocator, interval: u8) ![]const u8 {
         \\sample() {{
         \\  echo "sample $1"
         \\  head -n 1 /proc/stat
-        \\  cat /proc/[0-9]*/stat 2>/dev/null | awk '{{ if (!match($0, /.*\) /)) next; r = substr($0, RLENGTH + 1); split(r, f, " "); h = substr($0, 1, RLENGTH - 2); i = index(h, " ("); if (i == 0) next; print "p", substr(h, 1, i - 1), f[12], f[13], substr(h, i + 2) }}'
+        \\  for s in /proc/[0-9]*/stat; do read -r line 2>/dev/null <"$s" && printf '%s\n' "$line"; done | awk '{{ if (!match($0, /.*\) /)) next; r = substr($0, RLENGTH + 1); split(r, f, " "); if (f[12] + f[13] == 0) next; h = substr($0, 1, RLENGTH - 2); i = index(h, " ("); if (i == 0) next; print "p", substr(h, 1, i - 1), f[12], f[13], substr(h, i + 2) }}'
         \\}}
         \\sample 0
         \\sleep {d}
@@ -147,7 +154,10 @@ pub fn parse(arena: Allocator, text: []const u8) ParseError!Raw {
         } else if (std.mem.eql(u8, word, "ncpu")) {
             ncpu = std.fmt.parseInt(u32, it.next() orelse "", 10) catch null;
         } else if (std.mem.eql(u8, word, "load")) {
-            for (&load) |*l| l.* = std.fmt.parseFloat(f64, it.next() orelse "") catch null;
+            for (&load) |*l| {
+                const v = std.fmt.parseFloat(f64, it.next() orelse "") catch null;
+                l.* = if (v) |x| (if (std.math.isFinite(x) and x >= 0) x else null) else null;
+            }
         } else if (std.mem.eql(u8, word, "temp")) {
             const hwmon = it.next() orelse continue;
             const chip = it.next() orelse continue;
@@ -215,7 +225,7 @@ pub fn parse(arena: Allocator, text: []const u8) ParseError!Raw {
 }
 
 /// `hwmon12` → 12; anything else sorts last.
-fn hwmonIndex(name: []const u8) u32 {
+pub fn hwmonIndex(name: []const u8) u32 {
     if (!std.mem.startsWith(u8, name, "hwmon")) return std.math.maxInt(u32);
     return std.fmt.parseInt(u32, name["hwmon".len..], 10) catch std.math.maxInt(u32);
 }
@@ -268,7 +278,7 @@ pub fn usage(arena: Allocator, raw: Raw) Allocator.Error!Usage {
     const dt = raw.after.cpu.total -| raw.before.cpu.total;
     if (dt == 0) return .{ .busy = 0, .iowait = 0, .groups = &.{} };
     const total: f64 = @floatFromInt(dt);
-    const idle = (raw.after.cpu.idle -| raw.before.cpu.idle) + (raw.after.cpu.iowait -| raw.before.cpu.iowait);
+    const idle = (raw.after.cpu.idle -| raw.before.cpu.idle) +| (raw.after.cpu.iowait -| raw.before.cpu.iowait);
     const busy = 1 - @min(@as(f64, @floatFromInt(idle)) / total, 1);
     const iowait = @min(@as(f64, @floatFromInt(raw.after.cpu.iowait -| raw.before.cpu.iowait)) / total, 1);
     // One thread's ticks over the interval.
@@ -294,7 +304,7 @@ pub fn usage(arena: Allocator, raw: Raw) Allocator.Error!Usage {
             try spent.append(arena, 0);
         }
         groups.items[gop.value_ptr.*].procs += 1;
-        spent.items[gop.value_ptr.*] += d;
+        spent.items[gop.value_ptr.*] +|= d;
     }
     var out: std.ArrayList(Group) = .empty;
     for (groups.items, spent.items) |g, s| {
@@ -447,4 +457,9 @@ test "stem and script" {
     try testing.expect(std.mem.find(u8, s, "\nsleep 2\nsample 1\necho end\n") != null);
     try testing.expect(std.mem.find(u8, s, "h=${d##*/}") != null);
     try testing.expect(std.mem.find(u8, s, "print \"p\", substr(h, 1, i - 1), f[12], f[13], substr(h, i + 2) }'") != null);
+    // One line per stat file, its first only: a newline in a command name
+    // cannot pass a second line off as another process.
+    try testing.expect(std.mem.find(u8, s, "read -r line 2>/dev/null <\"$s\" && printf '%s\\n' \"$line\"; done | awk") != null);
+    try testing.expect(std.mem.find(u8, s, "\\\\") == null);
+    try testing.expect(std.mem.find(u8, s, "if (f[12] + f[13] == 0) next;") != null);
 }

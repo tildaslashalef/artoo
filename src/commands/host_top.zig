@@ -28,6 +28,18 @@ const default_interval = 2;
 /// History lists tasks that ran this long or longer, at most `shown_tasks`.
 const long_task = 60;
 const shown_tasks = 5;
+/// History reads tasks that started up to `task_lead` seconds before the
+/// window (a long backup begun earlier still overlaps it), at most
+/// `task_limit` of them.
+const task_lead = 86400;
+const task_limit = 500;
+
+/// Seconds from `start` to `end`; 0 when reversed, null when the
+/// difference does not fit (times from the API are not trusted).
+fn lasted(start: i64, end: i64) ?u64 {
+    const d = std.math.sub(i64, end, start) catch return null;
+    return @intCast(@max(d, 0));
+}
 
 pub const top = struct {
     pub const name = "top";
@@ -46,9 +58,10 @@ pub const top = struct {
         \\a guest using two vCPUs shows 200%. The host line is the share of all
         \\threads, iowait counted as idle. Processes sharing a command name
         \\are one row with their process count; a name is cut at its first /,
-        \\so kernel workers of one kind group (kworker/3:1 under kworker). A temperature is marked only against the
-        \\chip's own max and crit; without them it is shown as read. Many boards
-        \\expose no fan speed without an extra kernel module.
+        \\so kernel workers of one kind group (kworker/3:1 under kworker).
+        \\A temperature is marked only against the chip's own max and crit;
+        \\without them it is shown as read. Many boards expose no fan speed
+        \\without an extra kernel module.
         \\
         \\--since 10m (m, h or d; 1m-7d) looks back instead, for a burst that is
         \\over by the time you look. It reads the watchdog VM (role-watch)
@@ -56,9 +69,9 @@ pub const top = struct {
         \\each guest's CPU peak, when it was, the average, and how long the guest
         \\stayed above half its vCPUs; Loki gives the systemd units that wrote
         \\to each guest's journal in the minute up to 20 s after its peak,
-        \\which usually names the culprit. Proxmox records one point per guest every few
-        \\seconds, so a shorter burst shows averaged. The API lists the tasks
-        \\that ran in the window. Temperatures and the host's own processes
+        \\which usually names the culprit. Proxmox records one point per guest
+        \\per stats cycle (10 s), so a shorter burst shows averaged. The API
+        \\lists the tasks that ran in the window. Temperatures and the host's own processes
         \\are not recorded: only a live run shows them.
     ;
     pub const flags = [_]cli.Flag{
@@ -214,6 +227,12 @@ fn sensorName(ctx: *Context, raw: top_data.Raw, hwmon: []const u8, chip: []const
     var all: std.ArrayList(Each) = .empty;
     for (raw.temps) |t| try all.append(ctx.arena, .{ .hwmon = t.hwmon, .chip = t.chip });
     for (raw.fans) |f| try all.append(ctx.arena, .{ .hwmon = f.hwmon, .chip = f.chip });
+    // Temperatures and fans are each in hwmon order; together they are not.
+    std.sort.insertion(Each, all.items, {}, struct {
+        fn f(_: void, x: Each, y: Each) bool {
+            return top_data.hwmonIndex(x.hwmon) < top_data.hwmonIndex(y.hwmon);
+        }
+    }.f);
     for (all.items) |e| {
         if (!std.mem.eql(u8, e.chip, chip)) continue;
         const known = for (seen.items) |s| {
@@ -266,7 +285,7 @@ fn render(ctx: *Context, v: View) !void {
     var tasks: std.ArrayList(ui.blocks.Field) = .empty;
     for (v.tasks) |t| try tasks.append(a, .{
         .key = t.handle,
-        .value = try std.fmt.allocPrint(a, "{s}, running {f}", .{ t.user, ui.values.duration(if (t.start) |s| @intCast(@max(ctx.ui.now - s, 0)) else null) }),
+        .value = try std.fmt.allocPrint(a, "{s}, running {f}", .{ t.user, ui.values.duration(if (t.start) |s| lasted(s, ctx.ui.now) else null) }),
     });
     if (v.tasks.len == 0) try tasks.append(a, .{ .key = "Running", .value = "none", .role = .muted });
 
@@ -343,6 +362,9 @@ const PastView = struct {
     iowait: ?f64,
     load_peak: ?f64,
     tasks: []const PastTask,
+    /// True when `task_limit` tasks were read: older ones in the window
+    /// may be missing.
+    tasks_capped: bool,
     guests: []const PastGuest,
 };
 
@@ -351,9 +373,9 @@ fn runHistory(ctx: *Context, limit: usize, seconds: u64) !void {
     var c = try pve.Client.open(ctx);
     defer c.deinit();
     const w = try watch.watchVm(ctx, &c);
-    const recent = try task.list(&c, 50, .all);
-    const to = ctx.ui.now;
+    const to = ctx.test_hooks.now orelse ctx.ui.now;
     const from = to - @as(i64, @intCast(seconds));
+    const recent = try task.listStarted(&c, task_limit, from - task_lead, to);
 
     ctx.busy("reading the last {f} from {s}", .{ ui.values.duration(seconds), w.name });
     const q = try history.query(a, c.node, seconds);
@@ -362,7 +384,7 @@ fn runHistory(ctx: *Context, limit: usize, seconds: u64) !void {
         "--data-urlencode", try std.fmt.allocPrint(a, "query={s}", .{q}), "--data-urlencode", try std.fmt.allocPrint(a, "time={d}", .{to}),
     }, null, 60_000);
     if (!r.ok()) return ctx.fail(error.Protocol, "reading Proxmox's metrics on {s} failed: {s}", .{ w.name, try k.clean(ctx, edge.firstLine(if (r.err.len > 0) r.err else r.out)) });
-    const m = history.parseMetrics(a, r.out, seconds) catch |err| switch (err) {
+    const m = history.parseMetrics(a, r.out, from, to) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
         error.Malformed => return ctx.fail(error.Protocol, "VictoriaMetrics on {s} sent an unexpected answer", .{w.name}),
     };
@@ -437,6 +459,7 @@ fn runHistory(ctx: *Context, limit: usize, seconds: u64) !void {
         .iowait = m.host.iowait,
         .load_peak = m.host.load_peak,
         .tasks = tasks.items,
+        .tasks_capped = recent.len >= task_limit,
         .guests = guests,
     };
     if (ctx.json()) return ui.json.envelope(ctx.out, .pve, view, .{
@@ -477,7 +500,7 @@ fn renderHistory(ctx: *Context, v: PastView) !void {
     var long_tasks: std.ArrayList(Long) = .empty;
     for (v.tasks) |t| {
         const start = t.start orelse continue;
-        const took: u64 = @intCast(@max((t.end orelse v.to) - start, 0));
+        const took = lasted(start, t.end orelse v.to) orelse continue;
         if (took >= long_task) try long_tasks.append(a, .{ .t = t, .took = took });
     }
     std.sort.insertion(Long, long_tasks.items, {}, struct {
@@ -499,6 +522,7 @@ fn renderHistory(ctx: *Context, v: PastView) !void {
         .value = try std.fmt.allocPrint(a, "{d} {s} ('artoo task ls')", .{ rest, if (long_tasks.items.len > shown_tasks) "more" else "under a minute" }),
         .role = .muted,
     });
+    if (v.tasks_capped) try tasks.append(a, .{ .key = "Read", .value = try std.fmt.allocPrint(a, "the newest {d} tasks only: older ones may be missing", .{task_limit}), .role = .warn });
 
     try ui.blocks.detail(ctx.out, &ctx.ui, &.{
         .{ .title = "Host", .fields = host.items },
@@ -733,10 +757,11 @@ test "host top --since: the window from the watchdog, guests with their journal 
         .{ .respond = .{ .body = try agentOut(a, 0, history.sample_logs) } },
     });
     defer g.deinit();
+    g.h.hooks.now = history.sample_to;
     const root = cli.group("artoo", "t", &.{@import("host.zig").group});
 
     try testing.expectEqual(testkit.Exit.ok, g.h.run(&root, "host top --since 1h"));
-    try testing.expectEqualStrings("GET /api2/json/nodes/pve/tasks?limit=50&source=all HTTP/1.1", g.request(2));
+    try testing.expectEqualStrings("GET /api2/json/nodes/pve/tasks?limit=500&source=all&since=1795965000&until=1796055000 HTTP/1.1", g.request(2));
     const q = g.body(3);
     for ([_][]const u8{ "command=curl", "share_gt_over_time", "nodename", "3600s", "command=time%3D" }) |part|
         try testing.expect(std.mem.find(u8, q, part) != null);
@@ -788,6 +813,7 @@ test "host top --since: refusals before anything is read; JSON; no metrics; jour
         .{ .respond = .{ .body = try agentOut(a, 22, "") } },
     });
     defer g.deinit();
+    g.h.hooks.now = history.sample_to;
     const root = cli.group("artoo", "t", &.{@import("host.zig").group});
 
     for ([_][]const u8{ "host top --since 1h -i 2", "host top --since 5s", "host top --since 0m", "host top --since 8d", "host top --since 1h -l 0" }) |line|

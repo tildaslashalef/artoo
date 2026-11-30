@@ -97,7 +97,7 @@ pub fn read(ctx: *Context, script: []const u8, what: []const u8) ![]const u8 {
     const r = runner.run(ctx.io, ctx.arena, cmd, script) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled => |e| return e,
         error.NotFound => return ctx.fail(error.Network, "/usr/bin/ssh not found", .{}),
-        error.Failed => return ctx.fail(error.Network, "ssh to {s} failed to run", .{host}),
+        error.Failed => return ctx.fail(error.Network, "ssh to {s} failed to run, or {s} printed more than 1 MiB", .{ host, what }),
     };
     if (r.code == null or r.code.? != 0) {
         const why = try firstLine(ctx, r.stderr);
