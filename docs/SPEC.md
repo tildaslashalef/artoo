@@ -106,6 +106,7 @@ artoo config export FILE [--stdin] [--force] [--guest-passwords] | import FILE [
                                       artoo's setup to another machine (§6.1)
 
 artoo host show | health [CHECK…]     Proxmox node: versions, CPU/RAM/load, uptime; CHECK: api, node, storage, tasks, zfs, services
+artoo host top [-l N] [-i SECONDS]    what keeps the node busy: CPU, temperatures, processes by guest (§11)
 artoo storage ls | show STORAGE
 artoo task ls [--running|--failed] [-l N] | show TASK | log TASK [-a|--all] | wait TASK [--max-wait SECONDS]
 
@@ -363,7 +364,8 @@ printed, so the output is the same as without it.
   ends it first.
 - **Details:** `vm verify --all` and `status` count finished guests or
   sections and name the ones still running (`3/5 done, waiting on edge,
-  tunnel`); `doctor --connect` names the API being probed; other commands
+  tunnel`); `doctor --connect` names the API being probed; `host top`
+  says how long it samples (`sampling for 2s`); other commands
   show only the path and elapsed time. Details from concurrent tasks are
   serialized.
 
@@ -2550,6 +2552,61 @@ the command help; warnings do not fail. Total connection or
 authentication failure keeps exit 4/3; otherwise any failed or not-run
 requested check exits 8.
 
+`artoo host top [-l N] [-i SECONDS]` samples what keeps the node busy
+(loud fans, high load). It is a snapshot, not a refreshing view.
+
+- **Read over root SSH** (`pve.ssh_host`, `pve.ssh_identity`, the options
+  of §9.2's snippet placement): one fixed ASCII script, fed to `sh -s` on stdin so root's login
+  shell does not matter, with nothing interpolated but the interval
+  (1–10 s, default 2). It prints a versioned line format: the CPU count
+  (`/proc/stat`), the load average, every hwmon temperature (input, max,
+  crit, label) and fan speed (`/sys/class/hwmon`; no lm-sensors), each
+  VM's kvm PID (`/var/run/qemu-server/<vmid>.pid`), then two samples,
+  `-i` seconds apart, of `/proc/stat`'s `cpu` line and every process's
+  utime + stime from `/proc/<pid>/stat` (the command taken between the
+  first ` (` and the last `) `), and `end`. It changes nothing on the
+  host.
+- **Exits:** `-l` or `-i` out of range exits 2 before anything is read.
+  An SSH failure (ssh's 255) and a script that exits non-zero ("the
+  sampling script on Proxmox failed: <its first stderr line>") exit 4.
+  An answer without its version, a CPU count above 0, both samples (each
+  with a full `cpu` line) or `end` is unreadable: exit 4.
+- **Through the API:** guest names (`/nodes/<node>/qemu`) and up to 50
+  running tasks (`tasks?source=active`), read before the sample; their
+  failures keep the usual exit 3/4.
+- **Arithmetic** (artoo, not the script): host CPU and iowait are shares
+  of all threads between the two `/proc/stat` readings; CPU is `1 −
+  (idle + iowait)`, so iowait counts as idle, and guest time is inside
+  user time, so it is not added twice. Each row is a VM's kvm process
+  (its PID in a pid file), named `guest (vmid)` (the VMID alone when the
+  API does not list it), or every other process sharing a command name,
+  the name cut at its first `/` so kernel workers group
+  (`kworker/3:1-events` → `kworker`), with their process count. Row CPU
+  is top's figure: 100% is one thread busy, shown with one decimal below
+  10% and whole above. Ties are ordered by command name. A
+  process seen only in the second sample counts in full; one whose
+  counter went backwards (a reused PID) counts from zero; a process gone
+  by the second sample is not shown. Rows with no CPU time are left out;
+  the busiest `-l` (1–100, default 15) are shown.
+- **Sensors:** a temperature is marked warning at the chip's `max` and
+  failure at its `crit`, never against a threshold of artoo's; a limit of
+  0 or at least 200 °C is a placeholder and ignored. Sensors are listed in
+  hwmon number order; chips of one name on several hwmon devices are
+  numbered in that order (`nvme 1`, `nvme 2`). Temperatures have one
+  decimal and `°C` (` C` with `--ascii`), the limits in parentheses.
+  No temperatures or no fans read "none exposed" (many boards expose no
+  fan speed without an extra kernel module).
+- **Output:** Host (CPU, iowait, load), Sensors, Tasks (`none` when
+  idle), then the table PROCESS, GUEST, CPU, PROCS (PROCS drops first on
+  a narrow terminal), or "No process used CPU during the sample." JSON
+  carries the same view in raw units: `node`, `cpus` (host threads),
+  `cpu`, `iowait` (fractions), `load` (3, nullable);
+  `temperatures[]` `sensor`, `chip`, `hwmon`, `label`, `celsius`, `max`,
+  `crit`, `level` (`ok|warning|critical`); `fans[]` `sensor`, `chip`,
+  `hwmon`, `label`, `rpm`; `tasks[]` `handle`, `upid`, `user`, `start`;
+  `processes[]` `command`, `vmid`, `guest`, `threads` (busy threads),
+  `procs`. `meta` has `collected_at`, `interval_seconds` and `cpu_unit`.
+
 ## 12. Architecture
 
 ```text
@@ -2567,7 +2624,8 @@ src/
   http.zig, api.zig       transport (§8.1) + in-process fake server; shared client plumbing
   exec.zig                mutation pipeline (§8.2) + step ledger
   exposure.zig            the §9.6 hard rule
-  pve/ unifi/ cloudflare/ tailscale/   API clients and typed resources (§7, §10, §14, §17)
+  pve/ unifi/ cloudflare/ tailscale/   API clients and typed resources (§7, §10, §14, §17);
+                          pve/ also root SSH to the host (ssh.zig) and `host top`'s script and arithmetic (top.zig)
   guest/                  crypt512, vendor data, images, names, apt, host keys, payload/
   edge/, watch/           files rendered for the edge VM (§9.7) and the watchdog (§9.9)
   update/                 self-update (§16)
