@@ -45,7 +45,7 @@ pub fn report(ctx: *Context, c: *pve.Client, v: vms.Vm) !Report {
         },
     };
     var rows: std.ArrayList(Check) = .empty;
-    try rows.appendSlice(ctx.arena, try state.checks(ctx, st, v.name));
+    try rows.appendSlice(ctx.arena, try state.checks(ctx, st, v));
     if (st.isRex()) try rows.appendSlice(ctx.arena, try state.extraChecks(ctx, c, v, (try ctx.config()).guests.user));
     try rows.appendSlice(ctx.arena, try state.agentChecks(ctx, st));
     r.checks = rows.items;
@@ -58,7 +58,8 @@ pub const status = struct {
     pub const summary = "Show Rex and the agents on guests tagged rex (read-only)";
     pub const details =
         \\Reads, through the guest agent, how Rex is set up on each guest:
-        \\the package and where it comes from, the apt pin, linger, the
+        \\the package and where it comes from, the apt source's suite (the
+        \\guest's tag rex-<channel>, else rex.channel), the apt pin, linger, the
         \\personal server (and whether it runs an older version than the one
         \\installed), the xterm-rex terminfo, the agent skill for each agent
         \\found, the agy bridge, the agent profile (files changed on the guest
@@ -288,6 +289,28 @@ test "rex status: the skill row warns on what rex setup repairs and names what i
         "skill claude  ✓ ok           current; skill foreign, left alone\n",
         "skill pi      ▲ warning      session naming off — 'artoo rex setup naboo'\n",
     });
+}
+
+test "rex status: the apt source row follows the guest's tag rex-<channel>, else rex.channel" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const three = "{\"data\":[{\"vmid\":205,\"name\":\"naboo\",\"status\":\"running\",\"tags\":\"artoo;rex;rex-snapshot\"},{\"vmid\":206,\"name\":\"hoth\",\"status\":\"running\",\"tags\":\"artoo;rex\"},{\"vmid\":207,\"name\":\"dagobah\",\"status\":\"running\",\"tags\":\"artoo;rex;rex-preview;rex-snapshot\"}]}";
+    const user = "{\"server\":{\"running\":false},\"terminfo\":\"Ready\",\"skills\":[],\"agents\":[],\"errors\":[]}";
+    const snap = try execStatus(a, 0, try state.sample(a, .{ .suite = "snapshot", .user = user }));
+    const missing = try execStatus(a, 0, try state.sample(a, .{ .sources_file = false, .suite = "", .user = user }));
+    const x = try extras(a);
+    var g: testkit.Gateway = undefined;
+    try g.init(&.{ ans(three), ans(ping), ans(pid), ans(snap), x[0], x[1], x[2], x[3], ans(ping), ans(pid), ans(snap), x[0], x[1], x[2], x[3], ans(ping), ans(pid), ans(missing), x[0], x[1], x[2], x[3] });
+    defer g.deinit();
+    const r = root();
+    try testing.expectEqual(Exit.ok, g.h.run(&r, "rex status"));
+    try expectAll(g.h.stdout(), &.{
+        "apt source   ✓ ok           suite snapshot (tag rex-snapshot)\n",
+        "apt source   ▲ warning      suite snapshot, not preview — 'artoo rex setup hoth'\n",
+        "apt source   ▲ warning      its tags name two Rex channels (rex-preview, rex-snapshot); keep one (its Proxmox tags)\n",
+    });
+    try testing.expectEqual(@as(usize, 0), g.srv.unused());
 }
 
 test "vm verify: a guest tagged rex gets rex status's rows, not checked without its agent" {

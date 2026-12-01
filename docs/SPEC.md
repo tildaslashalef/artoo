@@ -417,7 +417,7 @@ with its default:
 | `guests.fence_allow_out` | empty | fenced guests' outbound exceptions, `VM PEER PROTO PORTS` entries separated by `;` (§9.11) |
 | `guests.snapshot_keep` | `2` | 1–10: artoo-owned snapshots (`artoo-…`) a guest may hold; `--snapshot` refuses at the cap, `vm snap prune` keeps this many (§9.16) |
 | `guests.snapshot_max_age_days` | `14` | 1–365: an older artoo-owned snapshot is a warning in `status`, `vm verify` and `vm snap ls`, and `vm snap prune` selects it (§9.16) |
-| `rex.channel` | `preview` | Rex's apt suite: `preview`, `snapshot` or `stable` (§18.2) |
+| `rex.channel` | `preview` | Rex's apt suite: `preview`, `snapshot` or `stable`; a guest's tag `rex-<channel>` overrides it (§18.2) |
 | `rex.default` | `false` | `vm new` sets up Rex on ordinary guests (§18.2) |
 | `agents.profile` | empty | the agent profile's directory on the workstation; empty: none (§18.5) |
 
@@ -3297,7 +3297,7 @@ packages, files and CLI: [API.md](API.md) §5.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `rex.channel` | `preview` | apt suite: `preview`, `snapshot` or `stable`. `rex setup` writes it; a change takes effect on the next `rex setup`. |
+| `rex.channel` | `preview` | apt suite: `preview`, `snapshot` or `stable`. `rex setup` writes it; a change takes effect on the next `rex setup`. A guest with the Proxmox tag `rex-preview`, `rex-snapshot` or `rex-stable` follows that suite instead (a canary ahead of the others, say); the operator sets the tag (`vm set VM tags=…`), artoo only reads it. |
 | `rex.default` | `false` | `true`: `vm new` sets up Rex on every ordinary guest it creates (`--no-rex` opts out); `false`: only with `--rex`. |
 | `agents.profile` | empty | the agent profile's directory on the workstation (§18.5); empty: no profile. |
 
@@ -3312,7 +3312,9 @@ right: a rerun on a set-up guest changes nothing and says so (exit 0,
 1. **apt key**: `/etc/apt/keyrings/rex-archive-keyring.gpg`, the binary
    keyring embedded in artoo ([API.md](API.md) §5), compared by SHA-256.
 2. **apt source**: `/etc/apt/sources.list.d/rex.sources` (deb822, suite
-   `rex.channel`, the guest's architecture).
+   `rex.channel`, or the guest's own from its tag `rex-<channel>`
+   (§18.2), which the plan names: `suite snapshot (tag rex-snapshot)`;
+   the guest's architecture).
 3. **apt pin**: `/etc/apt/preferences.d/rex`, exactly upstream's file
    (Rex's origin at 1001, every other origin at −1). Ubuntu's archive
    carries an unrelated `rex` (a Perl tool) that must never win.
@@ -3360,7 +3362,8 @@ baseline, §9.1).
 
 **Refusals** (exit 5, nothing sent): a template, a guest not tagged
 `artoo`, a role `edge`, `router` or `watch`, a stopped guest, a guest
-whose agent does not answer, an `agents.profile` that is not a directory
+whose agent does not answer, a guest whose `rex-` tags name two
+channels or a word that is not one (`rex-snapshots`), an `agents.profile` that is not a directory
 or holds a refused file (§18.5). Every guest is read first; one refused
 guest refuses the whole run, naming it.
 
@@ -3478,6 +3481,7 @@ fields below leave the guest.
 | Check | ok | warning | failed |
 | --- | --- | --- | --- |
 | package | Rex's origin, version | — | missing, or another origin |
+| apt source | the suite the guest follows: its tag `rex-<channel>`, else `rex.channel` (`suite snapshot (tag rex-snapshot)`) | another suite, no source file, or `rex-` tags that name two channels or none | — |
 | apt pin | Rex 1001, others −1 | Ubuntu's `rex` not at −1, Rex's origin not at 1001 or unknown to apt, the pin file missing or not upstream's | — |
 | linger | on | off (sessions end at logout) | — |
 | server | running version, sessions | installed ≠ running ("runs X; Y once it stops"), not running | — |
@@ -3495,7 +3499,7 @@ read fails. `profile` fails when `agents.profile` cannot be loaded or the
 guest's files cannot be read; a probe that fails as a whole is one
 failed row `rex`. A row that is not checked says why (no agent, no
 profile set). A stopped guest, or one whose agent does not answer, shows
-the rows package, apt pin, linger, server, terminfo and skill as not
+the rows package, apt source, apt pin, linger, server, terminfo and skill as not
 checked, which is not a failure. A terminal's records (an agent and its
 subagents) fold into one row with the most pressing state (blocked,
 error, working, done, idle). A named VM not tagged `rex` is refused
@@ -3567,7 +3571,7 @@ it again continues.
 ### 18.10 Testing
 
 Offline: the probe script's JSON for every state (a fresh guest, Rex
-from another origin, wrong pins, linger off, a stale server, an
+from another origin, a suite against the guest's channel tag, wrong pins, linger off, a stale server, an
 outdated skill, profile drift, each permission kind); the profile's
 refusals; the JSON merges; the bridge's hook output for each event; the
 hosts plan from a fake `rex` runner; the reboot guard. Live runs, each

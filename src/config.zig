@@ -160,7 +160,7 @@ pub const keys = [_]Key{
     .{ .name = "guests.fence_allow_out", .help = "Fenced guests' outbound exceptions: 'VM PEER tcp|udp PORTS' entries separated by ';'", .check = .fence_list },
     .{ .name = "guests.snapshot_keep", .help = "artoo-owned snapshots a guest may hold (--snapshot cap, prune keeps)", .check = .snapshot_keep },
     .{ .name = "guests.snapshot_max_age_days", .help = "Days after which an artoo-owned snapshot is a warning and pruned", .check = .days },
-    .{ .name = "rex.channel", .help = "Rex apt suite 'rex setup' installs from" },
+    .{ .name = "rex.channel", .help = "Rex apt suite 'rex setup' installs from (a guest's tag rex-<channel> wins)" },
     .{ .name = "rex.default", .help = "'vm new' sets up Rex on ordinary guests (true|false)" },
     .{ .name = "agents.profile", .help = "Directory of agent rules, skills and settings 'rex setup' copies (empty: none)", .check = .optional_path },
 };
