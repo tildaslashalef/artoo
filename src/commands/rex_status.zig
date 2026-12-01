@@ -295,13 +295,14 @@ test "rex status: the apt source row follows the guest's tag rex-<channel>, else
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const three = "{\"data\":[{\"vmid\":205,\"name\":\"naboo\",\"status\":\"running\",\"tags\":\"artoo;rex;rex-snapshot\"},{\"vmid\":206,\"name\":\"hoth\",\"status\":\"running\",\"tags\":\"artoo;rex\"},{\"vmid\":207,\"name\":\"dagobah\",\"status\":\"running\",\"tags\":\"artoo;rex;rex-preview;rex-snapshot\"}]}";
+    const three = "{\"data\":[{\"vmid\":205,\"name\":\"naboo\",\"status\":\"running\",\"tags\":\"artoo;rex;rex-snapshot\"},{\"vmid\":206,\"name\":\"hoth\",\"status\":\"running\",\"tags\":\"artoo;rex\"},{\"vmid\":207,\"name\":\"dagobah\",\"status\":\"running\",\"tags\":\"artoo;rex;rex-preview;rex-snapshot\"},{\"vmid\":208,\"name\":\"endor\",\"status\":\"running\",\"tags\":\"artoo;rex\"}]}";
     const user = "{\"server\":{\"running\":false},\"terminfo\":\"Ready\",\"skills\":[],\"agents\":[],\"errors\":[]}";
     const snap = try execStatus(a, 0, try state.sample(a, .{ .suite = "snapshot", .user = user }));
     const missing = try execStatus(a, 0, try state.sample(a, .{ .sources_file = false, .suite = "", .user = user }));
+    const other_file = try execStatus(a, 0, try state.sample(a, .{ .sources_sha256 = "0000", .user = user }));
     const x = try extras(a);
     var g: testkit.Gateway = undefined;
-    try g.init(&.{ ans(three), ans(ping), ans(pid), ans(snap), x[0], x[1], x[2], x[3], ans(ping), ans(pid), ans(snap), x[0], x[1], x[2], x[3], ans(ping), ans(pid), ans(missing), x[0], x[1], x[2], x[3] });
+    try g.init(&.{ ans(three), ans(ping), ans(pid), ans(snap), x[0], x[1], x[2], x[3], ans(ping), ans(pid), ans(snap), x[0], x[1], x[2], x[3], ans(ping), ans(pid), ans(missing), x[0], x[1], x[2], x[3], ans(ping), ans(pid), ans(other_file), x[0], x[1], x[2], x[3] });
     defer g.deinit();
     const r = root();
     try testing.expectEqual(Exit.ok, g.h.run(&r, "rex status"));
@@ -309,6 +310,7 @@ test "rex status: the apt source row follows the guest's tag rex-<channel>, else
         "apt source   ✓ ok           suite snapshot (tag rex-snapshot)\n",
         "apt source   ▲ warning      suite snapshot, not preview — 'artoo rex setup hoth'\n",
         "apt source   ▲ warning      its tags name two Rex channels (rex-preview, rex-snapshot); keep one (its Proxmox tags)\n",
+        "apt source   ▲ warning      suite preview, but not the file 'rex setup' writes — 'artoo rex setup endor'\n",
     });
     try testing.expectEqual(@as(usize, 0), g.srv.unused());
 }
