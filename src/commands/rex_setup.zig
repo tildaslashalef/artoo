@@ -187,7 +187,8 @@ pub const setup = struct {
         \\
         \\Refused, before anything is sent, for a template, a guest without
         \\the artoo tag, the edge, router or watchdog, a stopped guest or one
-        \\whose agent does not answer, and for an agents.profile that is not a
+        \\whose agent does not answer, a guest whose rex- tags name two channels
+        \\or a word that is not one, and for an agents.profile that is not a
         \\directory or holds a refused file (credentials, keys, .env, links).
         \\One refused guest refuses the whole run. No step starts a Rex server.
     ;

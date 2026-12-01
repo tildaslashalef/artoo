@@ -91,9 +91,13 @@ pub const State = struct {
     policy: ?Policy = null,
     /// `/etc/apt/preferences.d/rex`: upstream, other or missing.
     pin_file: []const u8 = "",
-    /// `/etc/apt/sources.list.d/rex.sources` exists, and its first suite.
+    /// `/etc/apt/sources.list.d/rex.sources` exists, its first suite and
+    /// its SHA-256 (hex), with `dpkg --print-architecture`: the file is
+    /// right when it is the one `rex setup` writes for the guest's channel.
     sources_file: bool = false,
     suite: []const u8 = "",
+    sources_sha256: []const u8 = "",
+    arch: []const u8 = "",
     linger: bool = false,
     /// The installed `rex version` (`0.1.0-snapshot.N`).
     rex_version: []const u8 = "",
@@ -208,9 +212,12 @@ fn probeScript(a: std.mem.Allocator, user: []const u8) ![]const u8 {
         \\  have=$(sed -e 's/[[:space:]]*$//' -e '/^$/d' -e '/^#/d' -e '/^Explanation:/d' /etc/apt/preferences.d/rex)
         \\  if [ "$have" = "$want" ]; then pf=upstream; else pf=other; fi
         \\fi
-        \\sf=false; sd=
+        \\sf=false; sd=; sh=
+        \\ar=$(dpkg --print-architecture 2>/dev/null) || ar=
         \\if [ -f /etc/apt/sources.list.d/rex.sources ]; then
-        \\  sf=true; sd=$(sed -n 's/^Suites:[[:space:]]*//p' /etc/apt/sources.list.d/rex.sources | head -n 1 | cut -d' ' -f1)
+        \\  sf=true
+        \\  sd=$(tr -d '\r' < /etc/apt/sources.list.d/rex.sources | sed -n 's/^[Ss]uites:[[:space:]]*//p' | head -n 1 | awk '{{print $1}}')
+        \\  sh=$(sha256sum /etc/apt/sources.list.d/rex.sources | cut -d' ' -f1)
         \\fi
         \\lg=false
         \\if [ -e "/var/lib/systemd/linger/$u" ] || [ "$(loginctl show-user "$u" -p Linger --value 2>/dev/null)" = yes ]; then lg=true; fi
@@ -220,7 +227,7 @@ fn probeScript(a: std.mem.Allocator, user: []const u8) ![]const u8 {
         \\  us=$({s}) || us=null
         \\  printf '%s' "$us" | jq -e . >/dev/null 2>&1 || us=null
         \\fi
-        \\jq -nc --arg st "$st" --arg ver "$ver" --arg mt "$mt" --argjson pol "$pol" --arg pf "$pf" --argjson sf "$sf" --arg sd "$sd" --argjson lg "$lg" --arg rv "$rv" --argjson us "$us" '{{package: {{status: $st, version: $ver, maintainer: $mt}}, policy: $pol, pin_file: $pf, sources_file: $sf, suite: $sd, linger: $lg, rex_version: $rv, user: $us}}'
+        \\jq -nc --arg st "$st" --arg ver "$ver" --arg mt "$mt" --argjson pol "$pol" --arg pf "$pf" --argjson sf "$sf" --arg sd "$sd" --arg sh "$sh" --arg ar "$ar" --argjson lg "$lg" --arg rv "$rv" --argjson us "$us" '{{package: {{status: $st, version: $ver, maintainer: $mt}}, policy: $pol, pin_file: $pf, sources_file: $sf, suite: $sd, sources_sha256: $sh, arch: $ar, linger: $lg, rex_version: $rv, user: $us}}'
     , .{ user, policy_awk, try guest.asUser(a, user, user_full) });
 }
 
@@ -417,7 +424,14 @@ fn sourceCheck(ctx: *Context, st: State, tags: []const u8, default: config.RexCh
     const ch = try guest.channelOf(a, tags, default, &why) orelse
         return .{ .name = name, .status = .warning, .detail = try std.fmt.allocPrint(a, "{s} (its Proxmox tags)", .{try k.clean(ctx, why)}) };
     if (!st.sources_file) return .{ .name = name, .status = .warning, .detail = try std.fmt.allocPrint(a, "no /etc/apt/sources.list.d/rex.sources — {s}", .{setup}) };
-    if (std.mem.eql(u8, st.suite, @tagName(ch.name))) return .{ .name = name, .status = .ok, .detail = try std.fmt.allocPrint(a, "suite {f}", .{ch}) };
+    if (std.mem.eql(u8, st.suite, @tagName(ch.name))) {
+        // The whole file, as `rex setup` judges it: the suite alone may
+        // hide another URI, key or architecture.
+        const setup_mod = @import("setup.zig");
+        const want = try setup_mod.sha256Hex(a, try setup_mod.sources(a, @tagName(ch.name), st.arch));
+        if (st.arch.len > 0 and std.mem.eql(u8, st.sources_sha256, want)) return .{ .name = name, .status = .ok, .detail = try std.fmt.allocPrint(a, "suite {f}", .{ch}) };
+        return .{ .name = name, .status = .warning, .detail = try std.fmt.allocPrint(a, "suite {f}, but not the file 'rex setup' writes — {s}", .{ ch, setup }) };
+    }
     const have = if (st.suite.len > 0) try std.fmt.allocPrint(a, "suite {s}", .{try k.clean(ctx, st.suite)}) else "no suite";
     return .{ .name = name, .status = .warning, .detail = try std.fmt.allocPrint(a, "{s}, not {f} — {s}", .{ have, ch, setup }) };
 }
@@ -529,6 +543,8 @@ pub fn sample(a: std.mem.Allocator, opts: struct {
     pin_file: []const u8 = "upstream",
     sources_file: bool = true,
     suite: []const u8 = "preview",
+    /// Null: the file `rex setup` writes for `suite` on amd64.
+    sources_sha256: ?[]const u8 = null,
     linger: bool = true,
     rex_version: []const u8 = "0.1.0-snapshot.23",
     user: ?[]const u8 = "{\"server\":{\"running\":true,\"version\":\"0.1.0-snapshot.23\",\"sessions\":2},\"terminfo\":\"Ready: xterm-rex resolves.\",\"skills\":[{\"id\":\"claude\",\"detected\":true,\"items\":[{\"kind\":\"skill\",\"state\":\"current\"},{\"kind\":\"hook\",\"state\":\"current\"}]},{\"id\":\"codex\",\"detected\":false,\"items\":[]}],\"agents\":[],\"errors\":[]}",
@@ -537,8 +553,8 @@ pub fn sample(a: std.mem.Allocator, opts: struct {
         "null"
     else
         try std.fmt.allocPrint(a, "{{\"installed\":\"{s}\",\"candidate\":\"{s}\",\"installed_origin\":\"{s}\",\"rex_priority\":{?d},\"other_priority\":{?d}}}", .{ opts.version, opts.version, opts.origin, opts.rex_priority, opts.other_priority });
-    return std.fmt.allocPrint(a, "{{\"package\":{{\"status\":\"{s}\",\"version\":\"{s}\",\"maintainer\":\"{s}\"}},\"policy\":{s},\"pin_file\":\"{s}\",\"sources_file\":{},\"suite\":\"{s}\",\"linger\":{},\"rex_version\":\"{s}\",\"user\":{s}}}", .{
-        opts.status, opts.version, opts.maintainer, pol, opts.pin_file, opts.sources_file, opts.suite, opts.linger, opts.rex_version, opts.user orelse "null",
+    return std.fmt.allocPrint(a, "{{\"package\":{{\"status\":\"{s}\",\"version\":\"{s}\",\"maintainer\":\"{s}\"}},\"policy\":{s},\"pin_file\":\"{s}\",\"sources_file\":{},\"suite\":\"{s}\",\"sources_sha256\":\"{s}\",\"arch\":\"amd64\",\"linger\":{},\"rex_version\":\"{s}\",\"user\":{s}}}", .{
+        opts.status, opts.version, opts.maintainer, pol, opts.pin_file, opts.sources_file, opts.suite, opts.sources_sha256 orelse try @import("setup.zig").sha256Hex(a, try @import("setup.zig").sources(a, opts.suite, "amd64")), opts.linger, opts.rex_version, opts.user orelse "null",
     });
 }
 

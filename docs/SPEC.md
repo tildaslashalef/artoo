@@ -3481,7 +3481,7 @@ fields below leave the guest.
 | Check | ok | warning | failed |
 | --- | --- | --- | --- |
 | package | Rex's origin, version | — | missing, or another origin |
-| apt source | the suite the guest follows: its tag `rex-<channel>`, else `rex.channel` (`suite snapshot (tag rex-snapshot)`) | another suite, no source file, or `rex-` tags that name two channels or none | — |
+| apt source | the file `rex setup` writes (step 2) for the suite the guest follows: its tag `rex-<channel>`, else `rex.channel` (`suite snapshot (tag rex-snapshot)`) | another suite, the right suite in another file, no source file, or `rex-` tags that name two channels or a word that is not a channel | — |
 | apt pin | Rex 1001, others −1 | Ubuntu's `rex` not at −1, Rex's origin not at 1001 or unknown to apt, the pin file missing or not upstream's | — |
 | linger | on | off (sessions end at logout) | — |
 | server | running version, sessions | installed ≠ running ("runs X; Y once it stops"), not running | — |

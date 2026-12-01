@@ -362,7 +362,8 @@ pub fn judge(a: Allocator, g: *Guest) !void {
         try g.current.append(a, .{ .kind = .key, .text = "apt key" });
     } else try items.append(a, .{ .kind = .key, .label = "apt key", .from = if (std.mem.eql(u8, st.key, "-")) null else "another keyring", .to = "Superlogical's signing key " ++ keyring_fingerprint, .content = keyring });
 
-    // 2. apt source: suite rex.channel, the guest's architecture.
+    // 2. apt source: the guest's channel (its tag rex-<channel>, else
+    // rex.channel), the guest's architecture.
     const src = try sources(a, g.channel, arch);
     if (std.mem.eql(u8, st.sources, try sha256Hex(a, src))) {
         try g.current.append(a, .{ .kind = .sources, .text = "apt source" });
