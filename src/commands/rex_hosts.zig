@@ -159,6 +159,10 @@ const SyncOp = struct {
             sent catch |err| {
                 if (err == error.OutOfMemory or err == error.Canceled) return err;
                 const why = ctx.diag orelse @errorName(err);
+                if (err == error.OutcomeUnknown) {
+                    l.set(i, .unknown, why);
+                    return ctx.fail(error.OutcomeUnknown, "{s}; check 'rex hosts list', then run 'artoo rex hosts sync' again", .{why});
+                }
                 l.set(i, .failed, why);
                 return ctx.fail(error.Partial, "{s}; run 'artoo rex hosts sync' again once that is fixed", .{why});
             };
@@ -267,6 +271,14 @@ pub fn fakeRex(g: *testkit.Gateway) ![]const u8 {
     return exe;
 }
 
+/// The identification before the first call: Superlogical's Rex answers
+/// `rex version --json`.
+pub fn expectVersion(fake: *FakeRunner, exe: []const u8) !void {
+    // The fake keeps argv: it must outlive this frame.
+    const argv = try fake.arena.dupe([]const u8, &.{ exe, "version", "--json", "--autostart=false" });
+    try fake.expect(argv, null, .{ .stdout = "{\"rex_version\":\"0.1.0-preview.25\",\"platform\":\"linux_x86_64\"}\n" });
+}
+
 /// `rex hosts list --json` with these `label=endpoint,endpoint` hosts.
 pub fn listJson(a: std.mem.Allocator, items: []const hosts.Host) ![]const u8 {
     // A host added with the CLI carries `added_from`; one saved in the app
@@ -307,7 +319,9 @@ test "rex hosts sync: adds, edits, removes the recorded, adopts, leaves a foreig
     });
     var fake: FakeRunner = .{ .arena = a };
     const list_argv: []const []const u8 = &.{ exe, "hosts", "list", "--json", "--autostart=false" };
+    try expectVersion(&fake, exe);
     try fake.expect(list_argv, null, .{ .stdout = before });
+    try expectVersion(&fake, exe);
     try fake.expect(list_argv, null, .{ .stdout = before });
     try fake.expect(&.{ exe, "hosts", "add", "hoth", hoth, "--autostart=false" }, null, .{});
     try fake.expect(&.{ exe, "hosts", "remove", "tatooine", "--autostart=false" }, null, .{});
@@ -352,9 +366,11 @@ test "rex hosts sync: edits a recorded host; a foreign one is named; nothing lef
     });
     var fake: FakeRunner = .{ .arena = a };
     const list_argv: []const []const u8 = &.{ exe, "hosts", "list", "--json", "--autostart=false" };
+    try expectVersion(&fake, exe);
     try fake.expect(list_argv, null, .{ .stdout = before });
     try fake.expect(&.{ exe, "hosts", "edit", "hoth", "--endpoint", hoth, "--autostart=false" }, null, .{});
     try fake.expect(list_argv, null, .{ .stdout = after });
+    try expectVersion(&fake, exe);
     try fake.expect(list_argv, null, .{ .stdout = after });
     g.h.hooks.runner = fake.runner();
 
@@ -376,12 +392,60 @@ test "rex hosts sync: refuses without a CLI or a running Rex, sends nothing" {
     const a = g.h.arena.allocator();
     const exe = try fakeRex(&g);
     var fake: FakeRunner = .{ .arena = a };
+    try expectVersion(&fake, exe);
     try fake.expect(&.{ exe, "hosts", "list", "--json", "--autostart=false" }, null, .{ .code = 1, .stderr = "rex: no server is running\n" });
     g.h.hooks.runner = fake.runner();
     try testing.expectEqual(Exit.refused, g.h.run(&root, "rex hosts sync -y"));
     try fake.done();
     try expectAll(g.h.stderr(), &.{"no running Rex on this machine ('rex hosts list' failed (exit 1): rex: no server is running); start Rex here"});
     try testing.expectEqual(@as(usize, 0), g.sent());
+}
+
+test "rex hosts sync: Perl's rex is never run; a rex that is not Superlogical's, or does not answer, refuses" {
+    var g: testkit.Gateway = undefined;
+    try g.init(&.{});
+    defer g.deinit();
+    const a = g.h.arena.allocator();
+    const exe = try fakeRex(&g);
+    var fake: FakeRunner = .{ .arena = a };
+    g.h.hooks.runner = fake.runner();
+    // Ubuntu's rex: told by its first line; the runner sees no call.
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = exe, .data = "#!/usr/bin/perl -w\nuse Rex::CLI;\n" });
+    try testing.expectEqual(Exit.refused, g.h.run(&root, "rex hosts sync -y"));
+    try expectAll(g.h.stderr(), &.{"/bin/rex is Perl's rex (Ubuntu's rex package), not Superlogical's Rex; start Rex here (or install its CLI)"});
+    try testing.expectEqual(@as(usize, 0), fake.seen.items.len);
+    // Another program: no rex_version.
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = exe, .data = "" });
+    try fake.expect(&.{ exe, "version", "--json", "--autostart=false" }, null, .{ .code = 1, .stderr = "no task version\n" });
+    try testing.expectEqual(Exit.refused, g.h.run(&root, "rex hosts sync -y"));
+    try expectAll(g.h.stderr(), &.{"/bin/rex is not Superlogical's Rex ('rex version --json' names no rex_version)"});
+    // One that hangs: ended at the deadline.
+    try fake.expect(&.{ exe, "version", "--json", "--autostart=false" }, null, .{ .hang = true });
+    try testing.expectEqual(Exit.refused, g.h.run(&root, "rex hosts sync -y"));
+    try expectAll(g.h.stderr(), &.{"/bin/rex did not answer 'rex version --json' within 15s"});
+    try expectVersion(&fake, exe);
+    try fake.expect(&.{ exe, "hosts", "list", "--json", "--autostart=false" }, null, .{ .hang = true });
+    try testing.expectEqual(Exit.refused, g.h.run(&root, "rex hosts sync -y"));
+    try expectAll(g.h.stderr(), &.{"no running Rex on this machine ('rex hosts list' did not answer within 15s)"});
+    try fake.done();
+    try testing.expectEqual(@as(usize, 0), g.sent());
+}
+
+test "rex hosts sync: an add that does not finish in time is unknown (exit 7), never retried" {
+    var g: testkit.Gateway = undefined;
+    try g.init(&.{ans(vm_list)});
+    defer g.deinit();
+    const a = g.h.arena.allocator();
+    const exe = try fakeRex(&g);
+    var fake: FakeRunner = .{ .arena = a };
+    try expectVersion(&fake, exe);
+    try fake.expect(&.{ exe, "hosts", "list", "--json", "--autostart=false" }, null, .{ .stdout = try listJson(a, &.{}) });
+    try fake.expect(&.{ exe, "hosts", "add", "hoth", "ssh://artoo@hoth.lab.example.com", "--autostart=false" }, null, .{ .hang = true });
+    g.h.hooks.runner = fake.runner();
+    try testing.expectEqual(Exit.unknown, g.h.run(&root, "rex hosts sync -y"));
+    try fake.done();
+    try expectAll(g.h.stdout(), &.{"add hoth   unknown  'rex hosts add' did not finish within 15s: whether it changed the host is unknown ('rex hosts list' shows it)"});
+    try expectAll(g.h.stderr(), &.{"check 'rex hosts list', then run 'artoo rex hosts sync' again"});
 }
 
 test "rex hosts sync: a failed add stops the run, recording only what was done" {
@@ -391,6 +455,7 @@ test "rex hosts sync: a failed add stops the run, recording only what was done" 
     const a = g.h.arena.allocator();
     const exe = try fakeRex(&g);
     var fake: FakeRunner = .{ .arena = a };
+    try expectVersion(&fake, exe);
     try fake.expect(&.{ exe, "hosts", "list", "--json", "--autostart=false" }, null, .{ .stdout = try listJson(a, &.{}) });
     try fake.expect(&.{ exe, "hosts", "add", "hoth", "ssh://artoo@hoth.lab.example.com", "--autostart=false" }, null, .{});
     try fake.expect(&.{ exe, "hosts", "add", "naboo", "ssh://artoo@naboo.lab.example.com", "--autostart=false" }, null, .{ .code = 1, .stderr = "label taken\n" });

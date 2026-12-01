@@ -629,7 +629,7 @@ const RenameOp = struct {
                 else => {
                     const why = ctx.diag orelse @errorName(err);
                     ctx.diag = null;
-                    l.set(i, .failed, why);
+                    l.set(i, if (err == error.OutcomeUnknown) .unknown else .failed, why);
                     return why;
                 },
             };
@@ -1333,6 +1333,7 @@ test "vm rename: the recorded Rex host is renamed, its endpoint NEW's machine na
     var fake: FakeRunner = .{ .arena = a };
     // Saved in Rex for Mac: renamed all the same, and the plan says to
     // rename it there too.
+    try rh.expectVersion(&fake, exe);
     try fake.expect(&.{ exe, "hosts", "list", "--json", "--autostart=false" }, null, .{ .stdout = try rh.listJson(a, &.{.{ .label = "naboo", .endpoints = &.{"ssh://artoo@naboo.lab.example.com"}, .in_app = true }}) });
     try fake.expect(&.{ exe, "hosts", "edit", "naboo", "--label", "hoth", "--endpoint", "ssh://artoo@hoth.lab.example.com", "--autostart=false" }, null, .{});
     g.h.hooks.runner = fake.runner();
@@ -1371,6 +1372,7 @@ test "vm rename: a failed Rex host rename fails only its step; the rest runs, ex
     var fake: FakeRunner = .{ .arena = a };
     // Saved in Rex for Mac: renamed all the same, and the plan says to
     // rename it there too.
+    try rh.expectVersion(&fake, exe);
     try fake.expect(&.{ exe, "hosts", "list", "--json", "--autostart=false" }, null, .{ .stdout = try rh.listJson(a, &.{.{ .label = "naboo", .endpoints = &.{"ssh://artoo@naboo.lab.example.com"}, .in_app = true }}) });
     try fake.expect(&.{ exe, "hosts", "edit", "naboo", "--label", "hoth", "--endpoint", "ssh://artoo@hoth.lab.example.com", "--autostart=false" }, null, .{ .code = 1, .stderr = "a host called hoth exists\n" });
     g.h.hooks.runner = fake.runner();
@@ -1393,6 +1395,7 @@ test "vm rename: without a running Rex the Rex host step is skipped with a note"
     try g.tmp.dir.createDirPath(testing.io, ".artoo");
     try g.tmp.dir.writeFile(testing.io, .{ .sub_path = ".artoo/rex-hosts.json", .data = "{\"labels\":[\"naboo\"]}\n" });
     var fake: FakeRunner = .{ .arena = a };
+    try @import("rex_hosts.zig").expectVersion(&fake, exe);
     try fake.expect(&.{ exe, "hosts", "list", "--json", "--autostart=false" }, null, .{ .code = 1, .stderr = "no server\n" });
     g.h.hooks.runner = fake.runner();
     try testing.expectEqual(Exit.ok, g.h.run(&root, "vm rename naboo hoth -y --confirm naboo"));

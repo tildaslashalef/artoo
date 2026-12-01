@@ -5,7 +5,9 @@
 //! and `vm rename`.
 //!
 //! The CLI runs through `proc.Runner` (argv only, never a shell) with
-//! `--autostart=false`, so artoo never starts a Rex server.
+//! `--autostart=false`, so artoo never starts a Rex server, and each call
+//! with a deadline. It is identified before its first call: Ubuntu's
+//! unrelated Perl `rex` would run a `Rexfile` task named like the command.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -26,6 +28,11 @@ pub const mac_bundle_cli = "/Applications/Rex.app/Contents/Helpers/Rex Server.re
 
 /// Never start a missing Rex server.
 const no_autostart = "--autostart=false";
+
+/// How long one call of the CLI may take: the workstation's own Rex
+/// answers it.
+pub const call_timeout_ms = 15_000;
+const call_timeout_s = call_timeout_ms / 1000;
 
 /// One host as `rex hosts list --json` lists it.
 pub const Host = struct {
@@ -98,10 +105,15 @@ pub const Rex = struct {
         try argv.appendSlice(a, &.{ r.exe, "hosts" });
         try argv.appendSlice(a, args);
         try argv.append(a, no_autostart);
-        const res = r.runner().run(r.ctx.io, a, argv.items, null) catch |err| switch (err) {
+        const res = r.runner().runFor(r.ctx.io, a, argv.items, null, call_timeout_ms) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => |e| return e,
             error.NotFound => return r.ctx.fail(error.Failed, "{s} could not be run", .{r.ctx.tilde(r.exe)}),
             error.Failed => return r.ctx.fail(error.Failed, "{s} failed to run", .{r.ctx.tilde(r.exe)}),
+            // A read just failed; a write may have happened: never retried.
+            error.Timeout => return if (std.mem.eql(u8, args[0], "list"))
+                r.ctx.fail(error.Failed, "'rex hosts list' did not answer within {d}s", .{call_timeout_s})
+            else
+                r.ctx.fail(error.OutcomeUnknown, "'rex hosts {s}' did not finish within {d}s: whether it changed the host is unknown ('rex hosts list' shows it)", .{ args[0], call_timeout_s }),
         };
         if (res.code != 0) {
             const why = firstLine(if (res.stderr.len > 0) res.stderr else res.stdout);
@@ -140,6 +152,44 @@ pub const Rex = struct {
     }
 };
 
+/// Why `exe` is not Superlogical's Rex, or null. Ubuntu's Perl `rex`
+/// is a script and is told by its first line without running it; any
+/// other must answer `rex version --json` with its `rex_version`.
+pub fn identify(ctx: *Context, exe: []const u8) !?[]const u8 {
+    const a = ctx.arena;
+    const name = ctx.tilde(exe);
+    if (try scriptLine(ctx.io, a, exe)) |line| if (std.mem.find(u8, line, "perl") != null)
+        return try std.fmt.allocPrint(a, "{s} is Perl's rex (Ubuntu's rex package), not Superlogical's Rex", .{name});
+    const runner = ctx.test_hooks.runner orelse proc.Runner{};
+    const res = runner.runFor(ctx.io, a, &.{ exe, "version", "--json", no_autostart }, null, call_timeout_ms) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        error.Timeout => return try std.fmt.allocPrint(a, "{s} did not answer 'rex version --json' within {d}s", .{ name, call_timeout_s }),
+        error.NotFound, error.Failed => return try std.fmt.allocPrint(a, "{s} could not be run", .{name}),
+    };
+    const Version = struct { rex_version: []const u8 = "" };
+    const v: ?Version = std.json.parseFromSliceLeaky(Version, a, res.stdout, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch null;
+    if (res.code != 0 or v == null or v.?.rex_version.len == 0)
+        return try std.fmt.allocPrint(a, "{s} is not Superlogical's Rex ('rex version --json' names no rex_version)", .{name});
+    return null;
+}
+
+/// The first line of `path` when it is a script (`#!…`), else null.
+fn scriptLine(io: Io, a: Allocator, path: []const u8) !?[]const u8 {
+    const f = Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return null,
+    };
+    defer f.close(io);
+    const buf = try a.alloc(u8, 128);
+    const n = f.readPositionalAll(io, buf, 0) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return null,
+    };
+    const head = buf[0..n];
+    if (!std.mem.startsWith(u8, head, "#!")) return null;
+    return head[0 .. std.mem.findScalar(u8, head, '\n') orelse head.len];
+}
+
 /// The CLI and its hosts, or why there is none to talk to.
 pub const Connection = union(enum) {
     ok: struct { rex: Rex, hosts: []const Host },
@@ -151,6 +201,7 @@ pub const Connection = union(enum) {
 pub fn connect(ctx: *Context) !Connection {
     const exe = (try locate(ctx.io, ctx.arena, ctx.env, platformBundle())) orelse
         return .{ .unavailable = if (platformBundle() != null) "no rex CLI on this machine (not on PATH, no Rex for Mac)" else "no rex CLI on this machine (not on PATH)" };
+    if (try identify(ctx, exe)) |why| return .{ .unavailable = why };
     const r: Rex = .{ .ctx = ctx, .exe = exe };
     const listed = r.list() catch |err| switch (err) {
         error.Failed => {

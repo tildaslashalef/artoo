@@ -405,6 +405,12 @@ from Superlogical's documentation and the packages themselves (SPEC §18).
 - **Terminfo:** `rex terminfo status --json` → `{term, reason, entry,
   system_guard_state, conclusion ("Ready: …" when ready), fix}`; `rex
   terminfo setup --system`.
+- **Identity:** `rex version --json` → `{rex_version, platform, commit,
+  built_at}` (Rex Server & CLI preview.25, read 2026-12-02); it accepts
+  `--autostart=false`. Ubuntu's `rex` is Perl's Rex, a Perl script that
+  takes its first argument as the name of a task in a `Rexfile` in the
+  current directory, so `rex hosts …` or `rex version` would run such a
+  task rather than fail.
 - **Hosts:** `rex hosts list --json` → `{home: {label, endpoint,
   this_machine, reached}, hosts: [{host: {id, label, endpoints[], icon,
   updated_at}, from, held}], warnings}`; `rex hosts add LABEL ENDPOINT…

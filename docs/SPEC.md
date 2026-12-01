@@ -3553,9 +3553,20 @@ it again continues.
   did not add is left alone and named in the plan, with the commands
   that let artoo manage it (`rex hosts remove LABEL`, then sync again).
 - The `rex` CLI is found on the PATH or in Rex for Mac's bundle
-  ([API.md](API.md) §5). Without it, or without a running Rex on the
+  ([API.md](API.md) §5), and identified before its first call: a script
+  whose first line names `perl` (Ubuntu's unrelated `rex`, which would
+  run a `Rexfile` task named like the command) is never run; any other
+  must answer `rex version --json --autostart=false` with a
+  `rex_version`. Without such a CLI ("…/rex is Perl's rex (Ubuntu's rex
+  package), not Superlogical's Rex"), or without a running Rex on the
   workstation, the command refuses (exit 5); it never starts Rex. `vm
   rm` and `vm rename` skip their Rex step with a note then.
+- Each call of the CLI has 15 s, after which it is killed. The
+  identification or a list that runs out counts as no running Rex. A
+  write (`add`, `edit`, `remove`) that runs out is never retried: its
+  step is unknown, and `rex hosts sync` stops there (exit 7, "check 'rex
+  hosts list'"); `vm rm` and `vm rename` mark their Rex step unknown and
+  end as with any other leftover (exit 8).
 - A plan that adds hosts notes that Rex for Mac lists only the hosts
   saved in the app ([API.md](API.md) §5), with the way to open them
   there: `rex hosts remove LABEL`, then Add Remote Host… in the app with
@@ -3574,7 +3585,8 @@ Offline: the probe script's JSON for every state (a fresh guest, Rex
 from another origin, a suite against the guest's channel tag, wrong pins, linger off, a stale server, an
 outdated skill, profile drift, each permission kind); the profile's
 refusals; the JSON merges; the bridge's hook output for each event; the
-hosts plan from a fake `rex` runner; the reboot guard. Live runs, each
+hosts plan from a fake `rex` runner (Perl's `rex` never run, a CLI
+that is not Rex, one that hangs); the reboot guard. Live runs, each
 under an approved plan (§13): a disposable guest with `vm new --rex`, a
 Rex session over SSH from the workstation, `rex status` with an agent
 working, `rex hosts sync`, the reboot guard, and `vm rm`; the bridge's
