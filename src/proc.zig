@@ -15,19 +15,33 @@ pub const Result = struct {
 
 pub const Error = error{ NotFound, Failed } || Allocator.Error || Io.Cancelable;
 
+/// `runFor`'s: also `Timeout`, the child killed at the deadline.
+pub const TimedError = Error || Io.Timeout.Error;
+
 /// A seam so stores can be tested without spawning anything.
 pub const Runner = struct {
     ctx: ?*anyopaque = null,
-    runFn: *const fn (ctx: ?*anyopaque, io: Io, arena: Allocator, argv: []const []const u8, stdin: ?[]const u8) Error!Result = runReal,
+    runFn: *const fn (ctx: ?*anyopaque, io: Io, arena: Allocator, argv: []const []const u8, stdin: ?[]const u8, timeout: Io.Timeout) TimedError!Result = runReal,
 
     pub fn run(r: Runner, io: Io, arena: Allocator, argv: []const []const u8, stdin: ?[]const u8) Error!Result {
-        return r.runFn(r.ctx, io, arena, argv, stdin);
+        return r.runFn(r.ctx, io, arena, argv, stdin, .none) catch |err| switch (err) {
+            // No deadline: never.
+            error.Timeout => error.Failed,
+            else => |e| e,
+        };
+    }
+
+    /// As `run`, but a child that has not closed its output within `ms`
+    /// milliseconds is killed: `error.Timeout`.
+    pub fn runFor(r: Runner, io: Io, arena: Allocator, argv: []const []const u8, stdin: ?[]const u8, ms: i64) TimedError!Result {
+        const t: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } };
+        return r.runFn(r.ctx, io, arena, argv, stdin, t.toDeadline(io));
     }
 };
 
 const max_output = 1 << 20;
 
-fn runReal(_: ?*anyopaque, io: Io, arena: Allocator, argv: []const []const u8, stdin: ?[]const u8) Error!Result {
+fn runReal(_: ?*anyopaque, io: Io, arena: Allocator, argv: []const []const u8, stdin: ?[]const u8, timeout: Io.Timeout) TimedError!Result {
     var child = std.process.spawn(io, .{
         .argv = argv,
         .stdin = if (stdin != null) .pipe else .ignore,
@@ -53,11 +67,13 @@ fn runReal(_: ?*anyopaque, io: Io, arena: Allocator, argv: []const []const u8, s
     var mr: Io.File.MultiReader = undefined;
     mr.init(arena, io, buf.toStreams(), &.{ child.stdout.?, child.stderr.? });
     defer mr.deinit();
-    while (mr.fill(64, .none)) |_| {
+    while (mr.fill(64, timeout)) |_| {
         if (mr.reader(0).buffered().len > max_output or mr.reader(1).buffered().len > max_output) return error.Failed;
     } else |err| switch (err) {
         error.EndOfStream => {},
         error.Canceled => return error.Canceled,
+        // The deferred kill ends the child.
+        error.Timeout => return error.Timeout,
         else => return error.Failed,
     }
     mr.checkAnyError() catch return error.Failed;
@@ -143,6 +159,18 @@ test "runReal: stdin in, stdout/stderr out, exit codes" {
     try testing.expectEqual(@as(?u8, 44), sh.code);
     try testing.expectEqualStrings("oops\n", sh.stderr);
     try testing.expectError(error.NotFound, r.run(testing.io, a.allocator(), &.{"/nonexistent/artoo-helper"}, null));
+}
+
+test "runFor: a child that does not finish by the deadline is killed: Timeout" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const r: Runner = .{};
+    const start = Io.Timestamp.now(testing.io, .awake);
+    try testing.expectError(error.Timeout, r.runFor(testing.io, a.allocator(), &.{ "sleep", "30" }, null, 200));
+    const took = start.durationTo(Io.Timestamp.now(testing.io, .awake));
+    try testing.expect(took.toMilliseconds() < 10_000);
+    const ok = try r.runFor(testing.io, a.allocator(), &.{ "sh", "-c", "echo fine" }, null, 10_000);
+    try testing.expectEqualStrings("fine\n", ok.stdout);
 }
 
 test "feed: stdin in, exit codes" {

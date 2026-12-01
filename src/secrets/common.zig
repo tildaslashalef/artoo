@@ -36,10 +36,11 @@ pub const FakeRunner = struct {
     next: usize = 0,
     seen: std.ArrayList([]const []const u8) = .empty,
 
-    const Step = struct { argv: []const []const u8, stdin: ?[]const u8, result: proc.Result };
+    const Step = struct { argv: []const []const u8, stdin: ?[]const u8, result: proc.Result, hang: bool = false };
 
-    pub fn expect(f: *FakeRunner, argv: []const []const u8, stdin: ?[]const u8, result: struct { code: ?u8 = 0, stdout: []const u8 = "", stderr: []const u8 = "" }) !void {
-        try f.script.append(f.arena, .{ .argv = argv, .stdin = stdin, .result = .{ .code = result.code, .stdout = result.stdout, .stderr = result.stderr } });
+    /// `hang`: the call never ends (`error.Timeout` under a deadline).
+    pub fn expect(f: *FakeRunner, argv: []const []const u8, stdin: ?[]const u8, result: struct { code: ?u8 = 0, stdout: []const u8 = "", stderr: []const u8 = "", hang: bool = false }) !void {
+        try f.script.append(f.arena, .{ .argv = argv, .stdin = stdin, .result = .{ .code = result.code, .stdout = result.stdout, .stderr = result.stderr }, .hang = result.hang });
     }
 
     pub fn runner(f: *FakeRunner) proc.Runner {
@@ -50,7 +51,7 @@ pub const FakeRunner = struct {
         try std.testing.expectEqual(f.script.items.len, f.next);
     }
 
-    fn run(ctx: ?*anyopaque, _: Io, _: Allocator, argv: []const []const u8, stdin: ?[]const u8) proc.Error!proc.Result {
+    fn run(ctx: ?*anyopaque, _: Io, _: Allocator, argv: []const []const u8, stdin: ?[]const u8, timeout: Io.Timeout) proc.TimedError!proc.Result {
         const f: *FakeRunner = @ptrCast(@alignCast(ctx.?));
         // argv usually lives in the caller's frame: keep a copy.
         const copy = f.arena.alloc([]const u8, argv.len) catch return error.OutOfMemory;
@@ -70,6 +71,7 @@ pub const FakeRunner = struct {
             std.debug.print("call mismatch:\n  want {any} stdin={?s}\n  got  {any} stdin={?s}\n", .{ step.argv, step.stdin, argv, stdin });
             return error.Failed;
         }
+        if (step.hang) return if (timeout == .none) error.Failed else error.Timeout;
         return step.result;
     }
 };

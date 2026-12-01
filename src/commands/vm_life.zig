@@ -1192,9 +1192,9 @@ const RmOp = struct {
                 error.OutOfMemory, error.Canceled => |e| return e,
                 else => {
                     const why = ctx.diag orelse @errorName(err);
-                    l.set(i, .failed, why);
+                    l.set(i, if (err == error.OutcomeUnknown) .unknown else .failed, why);
                     ctx.diag = null;
-                    return left.append(a, try std.fmt.allocPrint(a, "its Rex host {s} stays: {s}; run 'artoo rex hosts sync' to remove it", .{ r.label, why }));
+                    return left.append(a, try std.fmt.allocPrint(a, "its Rex host {s} {s}: {s}; run 'artoo rex hosts sync' to remove it", .{ r.label, if (err == error.OutcomeUnknown) "may stay" else "stays", why }));
                 },
             };
         }
@@ -2120,6 +2120,7 @@ test "vm rm: removes the guest's recorded Rex host after the destroy" {
     const ar = g.h.arena.allocator();
     const exe = try @import("rex_hosts.zig").fakeRex(&g);
     var fake: FakeRunner = .{ .arena = ar };
+    try @import("rex_hosts.zig").expectVersion(&fake, exe);
     try fake.expect(&.{ exe, "hosts", "list", "--json", "--autostart=false" }, null, .{ .stdout = try @import("rex_hosts.zig").listJson(ar, &.{.{ .label = "web-01", .endpoints = &.{"ssh://artoo@web-01.lab.example.com"} }}) });
     try fake.expect(&.{ exe, "hosts", "remove", "web-01", "--autostart=false" }, null, .{});
     g.h.hooks.runner = fake.runner();
@@ -2145,6 +2146,7 @@ test "vm rm: a Rex host saved in Rex for Mac is removed, and the plan says to re
     const ar = g.h.arena.allocator();
     const exe = try @import("rex_hosts.zig").fakeRex(&g);
     var fake: FakeRunner = .{ .arena = ar };
+    try @import("rex_hosts.zig").expectVersion(&fake, exe);
     try fake.expect(&.{ exe, "hosts", "list", "--json", "--autostart=false" }, null, .{ .stdout = try @import("rex_hosts.zig").listJson(ar, &.{.{ .label = "web-01", .endpoints = &.{"ssh://artoo@web-01.lab.example.com"}, .in_app = true }}) });
     try fake.expect(&.{ exe, "hosts", "remove", "web-01", "--autostart=false" }, null, .{});
     g.h.hooks.runner = fake.runner();
@@ -2163,6 +2165,7 @@ test "vm rm: a failed Rex host removal fails only its step (exit 8); no running 
         const ar = g.h.arena.allocator();
         const exe = try @import("rex_hosts.zig").fakeRex(&g);
         var fake: FakeRunner = .{ .arena = ar };
+        try @import("rex_hosts.zig").expectVersion(&fake, exe);
         try fake.expect(&.{ exe, "hosts", "list", "--json", "--autostart=false" }, null, .{ .stdout = try @import("rex_hosts.zig").listJson(ar, &.{.{ .label = "web-01", .endpoints = &.{"ssh://artoo@web-01.lab.example.com"} }}) });
         try fake.expect(&.{ exe, "hosts", "remove", "web-01", "--autostart=false" }, null, .{ .code = 1, .stderr = "home unreachable\n" });
         g.h.hooks.runner = fake.runner();
@@ -2180,6 +2183,7 @@ test "vm rm: a failed Rex host removal fails only its step (exit 8); no running 
         const ar = g.h.arena.allocator();
         const exe = try @import("rex_hosts.zig").fakeRex(&g);
         var fake: FakeRunner = .{ .arena = ar };
+        try @import("rex_hosts.zig").expectVersion(&fake, exe);
         try fake.expect(&.{ exe, "hosts", "list", "--json", "--autostart=false" }, null, .{ .stdout = try @import("rex_hosts.zig").listJson(ar, &.{.{ .label = "web-01", .endpoints = &.{"ssh://artoo@web-01.lab.example.com"} }}) });
         try fake.expect(&.{ exe, "hosts", "remove", "web-01", "--autostart=false" }, null, .{ .code = 1, .stderr = "home unreachable\n" });
         g.h.hooks.runner = fake.runner();
@@ -2194,6 +2198,7 @@ test "vm rm: a failed Rex host removal fails only its step (exit 8); no running 
         const ar = g.h.arena.allocator();
         const exe = try @import("rex_hosts.zig").fakeRex(&g);
         var fake: FakeRunner = .{ .arena = ar };
+        try @import("rex_hosts.zig").expectVersion(&fake, exe);
         try fake.expect(&.{ exe, "hosts", "list", "--json", "--autostart=false" }, null, .{ .code = 1, .stderr = "no server\n" });
         g.h.hooks.runner = fake.runner();
         try testing.expectEqual(Exit.ok, g.h.run(&root, "vm rm web-01 -y --confirm web-01"));
@@ -2216,6 +2221,7 @@ test "vm rm: a failed ssh config step fails only itself; the later steps still r
     try g.tmp.dir.writeFile(testing.io, .{ .sub_path = ".artoo/ssh_config", .data = try ssh_config.render(ar, s, blocks) });
     const exe = try @import("rex_hosts.zig").fakeRex(&g);
     var fake: FakeRunner = .{ .arena = ar };
+    try @import("rex_hosts.zig").expectVersion(&fake, exe);
     try fake.expect(&.{ exe, "hosts", "list", "--json", "--autostart=false" }, null, .{ .stdout = try @import("rex_hosts.zig").listJson(ar, &.{.{ .label = "web-01", .endpoints = &.{"ssh://artoo@web-01.lab.example.com"} }}) });
     try fake.expect(&.{ exe, "hosts", "remove", "web-01", "--autostart=false" }, null, .{});
     g.h.hooks.runner = fake.runner();
