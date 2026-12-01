@@ -6,6 +6,7 @@ const vms = @import("../pve/vm.zig");
 const template = @import("../commands/template.zig");
 const vm_cmd = @import("../commands/vm.zig");
 const vm_new = @import("../commands/vm_new.zig");
+const config = @import("../config.zig");
 
 /// The Proxmox tag of a guest with Rex.
 pub const tag = "rex";
@@ -26,6 +27,43 @@ pub fn refusal(v: vms.Vm) ?[]const u8 {
 
 pub fn tagged(v: vms.Vm) bool {
     return template.taggedWith(v.tags, tag);
+}
+
+/// The prefix of a guest's own channel tag (`rex-snapshot`).
+pub const channel_tag_prefix = tag ++ "-";
+
+/// The apt suite a guest follows, and whether its tag chose it.
+pub const Channel = struct {
+    name: config.RexChannel,
+    from_tag: bool = false,
+
+    /// "snapshot (tag rex-snapshot)" or "preview".
+    pub fn format(ch: Channel, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.writeAll(@tagName(ch.name));
+        if (ch.from_tag) try w.print(" (tag {s}{t})", .{ channel_tag_prefix, ch.name });
+    }
+};
+
+/// The channel of a guest with `tags`: its tag `rex-<channel>`, else
+/// `default` (`rex.channel`). Null, with `why` set, when its `rex-` tags
+/// name two channels or one that is not a channel.
+pub fn channelOf(a: std.mem.Allocator, tags: []const u8, default: config.RexChannel, why: *[]const u8) !?Channel {
+    var found: ?config.RexChannel = null;
+    var it = std.mem.tokenizeAny(u8, tags, ";, ");
+    while (it.next()) |t| {
+        if (!std.mem.startsWith(u8, t, channel_tag_prefix)) continue;
+        const word = t[channel_tag_prefix.len..];
+        const ch = std.meta.stringToEnum(config.RexChannel, word) orelse {
+            why.* = try std.fmt.allocPrint(a, "its tag {s} names no Rex channel (rex-preview, rex-snapshot or rex-stable)", .{t});
+            return null;
+        };
+        if (found) |f| if (f != ch) {
+            why.* = try std.fmt.allocPrint(a, "its tags name two Rex channels ({s}{t}, {s}{t}); keep one", .{ channel_tag_prefix, f, channel_tag_prefix, ch });
+            return null;
+        };
+        found = ch;
+    }
+    return if (found) |f| .{ .name = f, .from_tag = true } else .{ .name = default };
 }
 
 /// A shell script that runs `script` as `user` with Rex's environment
@@ -60,4 +98,24 @@ test "refusal" {
     try std.testing.expect(refusal(e) != null);
     e.tags = "";
     try std.testing.expect(refusal(e) != null);
+}
+
+test "channelOf: the guest's tag wins over rex.channel" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var why: []const u8 = "";
+    const plain = (try channelOf(a, "artoo;rex", .preview, &why)).?;
+    try std.testing.expectEqual(config.RexChannel.preview, plain.name);
+    try std.testing.expect(!plain.from_tag);
+    try std.testing.expectEqualStrings("preview", try std.fmt.allocPrint(a, "{f}", .{plain}));
+    const own = (try channelOf(a, "artoo;rex-snapshot;rex", .preview, &why)).?;
+    try std.testing.expectEqual(config.RexChannel.snapshot, own.name);
+    try std.testing.expectEqualStrings("snapshot (tag rex-snapshot)", try std.fmt.allocPrint(a, "{f}", .{own}));
+    // The same tag twice is one channel.
+    try std.testing.expect((try channelOf(a, "rex-stable;rex-stable", .snapshot, &why)).?.name == .stable);
+    try std.testing.expect(try channelOf(a, "artoo;rex-preview;rex-snapshot", .preview, &why) == null);
+    try std.testing.expect(std.mem.find(u8, why, "two Rex channels (rex-preview, rex-snapshot)") != null);
+    try std.testing.expect(try channelOf(a, "artoo;rex-snapshots", .preview, &why) == null);
+    try std.testing.expect(std.mem.find(u8, why, "rex-snapshots names no Rex channel") != null);
 }

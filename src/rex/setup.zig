@@ -298,6 +298,8 @@ pub const Guest = struct {
     vm: vms.Vm,
     user: []const u8,
     channel: []const u8,
+    /// How the plan names the channel: "snapshot (tag rex-snapshot)".
+    channel_text: []const u8 = "",
     state: State = .{},
     items: std.ArrayList(Item) = .empty,
     /// Reported, not redone.
@@ -368,7 +370,7 @@ pub fn judge(a: Allocator, g: *Guest) !void {
         .kind = .sources,
         .label = "apt source",
         .from = if (std.mem.eql(u8, st.sources, "-")) null else if (st.suite.len > 0) try std.fmt.allocPrint(a, "suite {s}, differs", .{try clean(a, st.suite)}) else "differs",
-        .to = try std.fmt.allocPrint(a, "suite {s}, {s} ({s})", .{ g.channel, arch, sources_path }),
+        .to = try std.fmt.allocPrint(a, "suite {s}, {s} ({s})", .{ if (g.channel_text.len > 0) g.channel_text else g.channel, arch, sources_path }),
         .content = src,
     });
 
@@ -520,7 +522,10 @@ pub fn readGuestWith(ctx: *Context, c: *pve.Client, v: vms.Vm, opts: Opts) !Gues
     if (guest.refusal(v)) |why| return ctx.fail(error.Refused, "{s} is {s}; Rex is for ordinary artoo guests — nothing was sent", .{ try k.clean(ctx, v.name), why });
     if (!v.running()) return ctx.fail(error.Refused, "{s} is {s}; start it first — nothing was sent", .{ v.name, v.status });
     if (!try agent.ping(c, v.vmid)) return ctx.fail(error.Refused, "the guest agent of {s} does not answer — nothing was sent", .{v.name});
-    var g: Guest = .{ .vm = v, .user = cfg.guests.user, .channel = @tagName(cfg.rex.channel), .agent_profile = opts.agent_profile, .force_profile = opts.force_profile };
+    var bad_tag: []const u8 = "";
+    const ch = try guest.channelOf(ctx.arena, v.tags, cfg.rex.channel, &bad_tag) orelse
+        return ctx.fail(error.Refused, "{s}: {s} — nothing was sent", .{ try k.clean(ctx, v.name), try k.clean(ctx, bad_tag) });
+    var g: Guest = .{ .vm = v, .user = cfg.guests.user, .channel = @tagName(ch.name), .channel_text = try std.fmt.allocPrint(ctx.arena, "{f}", .{ch}), .agent_profile = opts.agent_profile, .force_profile = opts.force_profile };
     g.state = try probe(c, v.vmid, g.user);
     try judge(ctx.arena, &g);
     if (g.refused) |why| return ctx.fail(error.Refused, "{s}: {s} — nothing was sent", .{ v.name, why });
@@ -837,6 +842,8 @@ pub const Fixture = struct {
     a: Allocator,
     key: []const u8 = keyring_sha256,
     sources_hash: ?[]const u8 = null,
+    /// The suite the guest's source names (its hash follows unless set).
+    suite: []const u8 = "preview",
     pin_hash: ?[]const u8 = null,
     pkg: []const u8 = "installed|0.1.0~alpha.23|Superlogical <packages@superlogical.com>",
     linger: bool = true,
@@ -855,9 +862,10 @@ pub const Fixture = struct {
     pub fn out(f: Fixture) ![]const u8 {
         const a = f.a;
         var o: std.ArrayList(u8) = .empty;
-        try o.print(a, "key {s}\nsources {s}\nsuite preview\npin {s}\narch amd64\npkg {s}\nuid 1000\nlinger {s}\n", .{
+        try o.print(a, "key {s}\nsources {s}\nsuite {s}\npin {s}\narch amd64\npkg {s}\nuid 1000\nlinger {s}\n", .{
             f.key,
-            f.sources_hash orelse try sha256Hex(a, try sources(a, "preview", "amd64")),
+            f.sources_hash orelse try sha256Hex(a, try sources(a, f.suite, "amd64")),
+            f.suite,
             f.pin_hash orelse try sha256Hex(a, pin),
             f.pkg,
             if (f.linger) "yes" else "no",
