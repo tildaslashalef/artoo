@@ -423,7 +423,10 @@ from Superlogical's documentation and the packages themselves (SPEC §18).
   2026-11-26) lists only the hosts saved in the app: a host added with
   `rex hosts add` (its record carries `added_from`) is listed by the CLI
   and reachable with `rex -S LABEL`, but the app never shows it, with or
-  without `--icon`, even after a restart. The app's Add Remote Host…
+  without `--icon`, even after a restart. Seen again 2026-12-02 with app
+  0.1.0 (build 2200) and CLI preview.25, after restarting the server and
+  the app; upstream's report ("host sync is app → server only") is
+  deferred in the Rex Beta feedback. The app's Add Remote Host…
   saves `{label, endpoints, icon}` without `added_from`, and the CLI lists
   that one too. The app keeps its own copy of such a host: `rex hosts
   remove LABEL` succeeds, then the app writes the host back within
