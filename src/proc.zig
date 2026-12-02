@@ -55,7 +55,17 @@ fn runReal(_: ?*anyopaque, io: Io, arena: Allocator, argv: []const []const u8, s
         error.Canceled => return error.Canceled,
         else => return error.Failed,
     };
-    defer child.kill(io);
+    // Every early return (the deadline, too much output, a cancel) ends
+    // the child: std's kill sends only SIGTERM and then waits without a
+    // limit, so a child that ignores it would hang artoo. SIGKILL, then
+    // reap it; a child already waited for has no id. Runs after the
+    // reader's deinit has cancelled its reads.
+    defer if (child.id) |pid| {
+        if (builtin.os.tag == .windows) child.kill(io) else {
+            std.posix.kill(pid, .KILL) catch {};
+            _ = child.wait(io) catch {};
+        }
+    };
 
     if (stdin) |bytes| {
         // Inputs are small (one secret or command line); write all, then
@@ -75,13 +85,7 @@ fn runReal(_: ?*anyopaque, io: Io, arena: Allocator, argv: []const []const u8, s
     } else |err| switch (err) {
         error.EndOfStream => {},
         error.Canceled => return error.Canceled,
-        error.Timeout => {
-            // The deferred kill sends only SIGTERM and then waits without
-            // a limit; a child that ignores it must not outlive the
-            // deadline. SIGKILL first, then that kill reaps it.
-            if (builtin.os.tag != .windows) if (child.id) |pid| std.posix.kill(pid, .KILL) catch {};
-            return error.Timeout;
-        },
+        error.Timeout => return error.Timeout,
         else => return error.Failed,
     }
     mr.checkAnyError() catch return error.Failed;
@@ -179,8 +183,10 @@ test "runFor: a child that does not finish by the deadline is killed: Timeout" {
     try testing.expect(took.toMilliseconds() < 10_000);
     // One that ignores SIGTERM ends at the deadline too.
     const start2 = Io.Timestamp.now(testing.io, .awake);
-    try testing.expectError(error.Timeout, r.runFor(testing.io, a.allocator(), &.{ "sh", "-c", "trap '' TERM; sleep 30" }, null, 200));
+    try testing.expectError(error.Timeout, r.runFor(testing.io, a.allocator(), &.{ "sh", "-c", "trap '' TERM; exec sleep 30" }, null, 200));
     try testing.expect(start2.durationTo(Io.Timestamp.now(testing.io, .awake)).toMilliseconds() < 10_000);
+    // So does one that writes too much and ignores SIGTERM.
+    try testing.expectError(error.Failed, r.run(testing.io, a.allocator(), &.{ "sh", "-c", "trap '' TERM; exec yes" }, null));
     const ok = try r.runFor(testing.io, a.allocator(), &.{ "sh", "-c", "echo fine" }, null, 10_000);
     try testing.expectEqualStrings("fine\n", ok.stdout);
 }
