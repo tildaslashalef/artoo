@@ -315,6 +315,22 @@ test "rex status: the apt source row follows the guest's tag rex-<channel>, else
     try testing.expectEqual(@as(usize, 0), g.srv.unused());
 }
 
+test "rex status: Superlogical's build its suite no longer offers warns with the upgrade, never fails" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const user = "{\"server\":{\"running\":false},\"terminfo\":\"Ready\",\"skills\":[],\"agents\":[],\"errors\":[]}";
+    const pruned = try execStatus(a, 0, try state.sample(a, .{ .origin = "local", .candidate = "0.1.0~alpha.30", .user = user }));
+    const x = try extras(a);
+    var g: testkit.Gateway = undefined;
+    try g.init(&.{ ans(list), ans(ping), ans(pid), ans(pruned), x[0], x[1], x[2], x[3] });
+    defer g.deinit();
+    const r = root();
+    try testing.expectEqual(Exit.ok, g.h.run(&r, "rex status naboo"));
+    try expectAll(g.h.stdout(), &.{"package      ▲ warning      0.1.0~alpha.23, no longer offered by Rex's repository; 'artoo vm upgrade naboo' installs 0.1.0~alpha.30\n"});
+    try testing.expectEqual(@as(usize, 0), g.srv.unused());
+}
+
 test "vm verify: a guest tagged rex gets rex status's rows, not checked without its agent" {
     const one = "{\"data\":[{\"vmid\":100,\"name\":\"naboo\",\"status\":\"stopped\",\"tags\":\"artoo;rex\"}]}";
     const R = testkit.Gateway.FakeServer.Route;
