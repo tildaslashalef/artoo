@@ -83,7 +83,8 @@ releases (`artoo update`).
 
 > **Experimental.** Rex support is new and takes shape over the coming
 > releases: commands, output and defaults may still change. Rex itself
-> is in preview; artoo installs it from Superlogical's `preview` channel.
+> is in preview; guests follow Superlogical's `preview` channel unless
+> told otherwise.
 
 [Rex](https://www.superlogical.com/rex) by
 [Superlogical](https://www.superlogical.com) is a terminal and
@@ -94,25 +95,34 @@ artoo turns an ordinary guest into a place to run coding agents:
 ```sh
 artoo vm new hoth --rex       # a new guest with Rex, or 'artoo rex setup hoth' for an existing one
 artoo rex hosts sync          # add every Rex guest to the workstation's Rex hosts
-artoo rex status hoth         # package, pins, server, skills, profile, permissions, agents at work
+artoo rex status hoth         # package, apt source, server, skills, profile, permissions, agents at work
 ```
 
-- **Rex from its signed apt repository**, pinned, with linger so sessions
-  survive logout, the terminfo, and Rex's agent skill for Claude Code and
-  Antigravity (`agy`). You install and sign in to the agents yourself;
-  artoo never touches their credentials.
+- **Rex from its signed apt repository**, pinned so Ubuntu's unrelated
+  `rex` never wins, with linger so sessions survive logout and the
+  terminfo. Claude Code gets Rex's agent skill; Antigravity (`agy`) gets
+  the same through an artoo bridge that reports its sessions to Rex. You
+  install and sign in to the agents yourself; artoo never touches their
+  credentials.
+- **A channel per guest**: `rex.channel` sets the suite every guest
+  follows (`preview` by default), and a guest's Proxmox tag
+  `rex-snapshot` or `rex-stable` picks its own, for a canary. `rex
+  status` flags a guest on the wrong suite, `rex setup` moves it, and
+  `vm upgrade` installs the new build.
 - **One agent setup on every guest**: point `agents.profile` at a
   directory (your skills, `CLAUDE.md`, settings) and `rex setup` copies it
   to each guest, merging JSON settings with what the guest already has.
 - **Permissions follow reach**: a fenced guest with no SSH keys lets the
   agents run without asking; every other guest keeps them asking.
 - **The lab knows an agent is working**: `vm reboot --pending` skips a
-  guest whose agent is busy, `vm upgrade` names them, and `vm rm` and
-  `vm rename` remove or rename its Rex host.
+  guest whose agent is busy, `vm upgrade` names them, `vm verify` shows
+  the same rows as `rex status`, and `vm rm` and `vm rename` remove or
+  rename its Rex host.
 - **Reached over SSH** (`ssh://user@guest`) through the config of
   `vm ssh-config`: no listener on the guest, no tailnet node per guest.
-  Rex for Mac lists only hosts saved in the app, so add a guest there
-  with the same address (Settings > Remote Hosts).
+  Rex for Mac lists only hosts saved in the app, so add a guest there,
+  named after it and with the same address (Settings > Remote Hosts);
+  `rex hosts sync` then adopts it instead of adding a second one.
 
 The details are in [docs/SPEC.md](docs/SPEC.md) §18.
 
