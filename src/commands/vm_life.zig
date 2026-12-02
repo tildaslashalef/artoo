@@ -352,6 +352,11 @@ fn parseAssignment(ctx: *Context, word: []const u8) !Assignment {
             while (it.next()) |t| {
                 for (t) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_' and ch != '.')
                     return ctx.fail(error.Usage, "tag '{s}' may only use letters, digits, '-', '_' and '.'", .{t});
+                // Proxmox keeps one of two tags that differ only in case
+                // (its default tag style): which one would be a guess.
+                var seen = std.mem.tokenizeScalar(u8, out.items, ';');
+                while (seen.next()) |s| if (std.ascii.eqlIgnoreCase(s, t) and !std.mem.eql(u8, s, t))
+                    return ctx.fail(error.Usage, "tags '{s}' and '{s}' differ only in case; keep one", .{ s, t });
                 if (out.items.len > 0) try out.append(a, ';');
                 try out.appendSlice(a, t);
             }
@@ -438,8 +443,8 @@ const SetOp = struct {
         op.digest = pve.str(op.config, "digest") orelse "";
     }
 
-    /// Proxmox stores tags sorted (and, by the datacenter's tag-style,
-    /// perhaps lower-cased): they are a set, not a string.
+    /// Proxmox stores tags sorted and without duplicates: they are a set,
+    /// not a string. Case is kept, so it counts.
     fn sameValue(key: Key, stored: []const u8, wanted: []const u8) bool {
         if (key != .tags) return std.mem.eql(u8, stored, wanted);
         return tagsWithin(stored, wanted) and tagsWithin(wanted, stored);
@@ -449,7 +454,7 @@ const SetOp = struct {
         var it = std.mem.tokenizeAny(u8, xs, ",; ");
         outer: while (it.next()) |x| {
             var jt = std.mem.tokenizeAny(u8, ys, ",; ");
-            while (jt.next()) |y| if (std.ascii.eqlIgnoreCase(x, y)) continue :outer;
+            while (jt.next()) |y| if (std.mem.eql(u8, x, y)) continue :outer;
             return false;
         }
         return true;
@@ -1805,9 +1810,11 @@ test "vm power: no-ops refused, stop needs the typed name, failed task exits 6" 
     try testing.expectEqual(@as(usize, 5), g.sent());
 }
 
-test "vm set: tags compare as a set (Proxmox sorts them, may lower-case them)" {
+test "vm set: tags compare as a set (Proxmox sorts them, drops duplicates), case counts" {
     try testing.expect(SetOp.sameValue(.tags, "artoo;rex-snapshot;role-dev;tailnet", "artoo;role-dev;tailnet;rex-snapshot"));
-    try testing.expect(SetOp.sameValue(.tags, "artoo;web", "Web;artoo"));
+    try testing.expect(SetOp.sameValue(.tags, "artoo;web", "web;artoo;web"));
+    try testing.expect(!SetOp.sameValue(.tags, "artoo;Web", "web;artoo"));
+    try testing.expect(!SetOp.sameValue(.tags, "artoo", ""));
     try testing.expect(!SetOp.sameValue(.tags, "artoo;web", "artoo;web;db"));
     try testing.expect(!SetOp.sameValue(.tags, "artoo;web;db", "artoo;web"));
     try testing.expect(!SetOp.sameValue(.description, "a b", "b a"));
@@ -1832,6 +1839,8 @@ test "vm set: validated, digest-guarded PUT of changed keys only" {
     defer g.deinit();
     try testing.expectEqual(Exit.usage, g.h.run(&root, "vm set web-01 bios=ovmf"));
     try testing.expectEqual(Exit.usage, g.h.run(&root, "vm set web-01 memory=lots"));
+    try testing.expectEqual(Exit.usage, g.h.run(&root, "vm set web-01 tags=web,Web"));
+    try testing.expect(std.mem.indexOf(u8, g.h.stderr(), "tags 'web' and 'Web' differ only in case; keep one") != null);
     // Proxmox stores the tags sorted: the fresh read's order differs.
     try testing.expectEqual(Exit.ok, g.h.run(&root, "vm set web-01 memory=4G cores=2 tags=web,artoo -y"));
     try testing.expectEqualStrings("PUT /api2/json/nodes/pve/qemu/100/config HTTP/1.1", g.request(4));
