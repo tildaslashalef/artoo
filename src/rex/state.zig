@@ -44,6 +44,8 @@ pub const Policy = struct {
     /// rex: from pkgs.superlogical.com; other: another origin; local: only
     /// dpkg's status (a .deb installed by hand); empty: not installed.
     installed_origin: []const u8 = "",
+    /// The same for apt's candidate; empty when it has none.
+    candidate_origin: []const u8 = "",
     /// The highest pin priority of a version from Rex's origin / from any
     /// other origin (Ubuntu's archive); null when apt knows none.
     rex_priority: ?i64 = null,
@@ -183,6 +185,7 @@ const policy_awk =
     \\    if (rex) { if (rp == "" || p + 0 > rp + 0) rp = p; if (v == inst) io = "rex" }
     \\    else if (oth) { if (op == "" || p + 0 > op + 0) op = p; if (v == inst && io == "") io = "other" }
     \\    else if (v == inst && io == "") io = "local"
+    \\    if (v == cand && co == "") co = (rex ? "rex" : (oth ? "other" : "local"))
     \\  }
     \\  v = ""; rex = 0; oth = 0
     \\}
@@ -194,7 +197,7 @@ const policy_awk =
     \\  flush()
     \\  if (inst == "") exit
     \\  if (inst == "(none)") { inst = ""; io = "" }
-    \\  printf "{\"installed\":\"%s\",\"candidate\":\"%s\",\"installed_origin\":\"%s\",\"rex_priority\":%s,\"other_priority\":%s}\n", inst, cand, io, (rp == "" ? "null" : rp), (op == "" ? "null" : op)
+    \\  printf "{\"installed\":\"%s\",\"candidate\":\"%s\",\"installed_origin\":\"%s\",\"candidate_origin\":\"%s\",\"rex_priority\":%s,\"other_priority\":%s}\n", inst, cand, io, co, (rp == "" ? "null" : rp), (op == "" ? "null" : op)
     \\}'
 ;
 
@@ -338,8 +341,10 @@ pub fn checks(ctx: *Context, st: State, v: vms.Vm) ![]const Check {
     const pkg_ok = st.isRex() and st.policy != null and std.mem.eql(u8, st.policy.?.installed_origin, "rex");
     const pol = st.policy orelse Policy{};
     const pruned = std.mem.eql(u8, pol.installed_origin, "local");
-    const upgrade = if (pol.candidate.len > 0 and !std.mem.eql(u8, pol.candidate, st.package.version))
-        try std.fmt.allocPrint(a, "; 'artoo vm upgrade {s}' installs {s}", .{ name, try k.clean(ctx, pol.candidate) })
+    // Named only when apt's candidate is Rex's own: another origin's
+    // candidate would replace Rex with Ubuntu's unrelated package.
+    const upgrade = if (std.mem.eql(u8, pol.candidate_origin, "rex") and !std.mem.eql(u8, pol.candidate, st.package.version))
+        try std.fmt.allocPrint(a, "; 'artoo vm upgrade {s}' installs {s} from Rex's repository", .{ name, try k.clean(ctx, pol.candidate) })
     else
         "";
     try out.append(a, if (!std.mem.eql(u8, st.package.status, "ii"))
@@ -347,10 +352,11 @@ pub fn checks(ctx: *Context, st: State, v: vms.Vm) ![]const Check {
     else if (!st.isRex())
         .{ .name = "package", .status = .failed, .detail = try std.fmt.allocPrint(a, "rex {s} is another package (Maintainer {s}), not Rex — {s}", .{ try k.clean(ctx, st.package.version), try k.clean(ctx, st.package.maintainer), setup }) }
     else if (!pkg_ok and pruned)
-        // Superlogical's build that its suite no longer offers (daily
-        // builds are pruned): only dpkg knows it. 'rex setup' keeps an
-        // installed Rex; an upgrade moves it on.
-        .{ .name = "package", .status = .warning, .detail = try std.fmt.allocPrint(a, "{s}, no longer offered by Rex's repository{s}", .{ try k.clean(ctx, st.package.version), upgrade }) }
+        // Superlogical's build that no apt source offers: its suite pruned
+        // it (daily builds are), or it was installed by hand. 'rex setup'
+        // keeps an installed Rex; an upgrade moves it on. The source and
+        // pin rows say whether apt still reaches Rex's repository.
+        .{ .name = "package", .status = .warning, .detail = try std.fmt.allocPrint(a, "{s}, offered by no apt source (only dpkg knows it){s}", .{ try k.clean(ctx, st.package.version), upgrade }) }
     else if (!pkg_ok)
         .{ .name = "package", .status = .failed, .detail = try std.fmt.allocPrint(a, "{s} not from Rex's origin (pkgs.superlogical.com) — {s}", .{ try k.clean(ctx, st.package.version), setup }) }
     else
@@ -551,6 +557,8 @@ pub fn sample(a: std.mem.Allocator, opts: struct {
     origin: []const u8 = "rex",
     /// apt's candidate; null: the installed version.
     candidate: ?[]const u8 = null,
+    /// Null: `origin`.
+    candidate_origin: ?[]const u8 = null,
     rex_priority: ?i64 = 1001,
     other_priority: ?i64 = -1,
     pin_file: []const u8 = "upstream",
@@ -565,7 +573,7 @@ pub fn sample(a: std.mem.Allocator, opts: struct {
     const pol = if (opts.origin.len == 0 and opts.rex_priority == null and opts.other_priority == null)
         "null"
     else
-        try std.fmt.allocPrint(a, "{{\"installed\":\"{s}\",\"candidate\":\"{s}\",\"installed_origin\":\"{s}\",\"rex_priority\":{?d},\"other_priority\":{?d}}}", .{ opts.version, opts.candidate orelse opts.version, opts.origin, opts.rex_priority, opts.other_priority });
+        try std.fmt.allocPrint(a, "{{\"installed\":\"{s}\",\"candidate\":\"{s}\",\"installed_origin\":\"{s}\",\"candidate_origin\":\"{s}\",\"rex_priority\":{?d},\"other_priority\":{?d}}}", .{ opts.version, opts.candidate orelse opts.version, opts.origin, opts.candidate_origin orelse opts.origin, opts.rex_priority, opts.other_priority });
     return std.fmt.allocPrint(a, "{{\"package\":{{\"status\":\"{s}\",\"version\":\"{s}\",\"maintainer\":\"{s}\"}},\"policy\":{s},\"pin_file\":\"{s}\",\"sources_file\":{},\"suite\":\"{s}\",\"sources_sha256\":\"{s}\",\"arch\":\"amd64\",\"linger\":{},\"rex_version\":\"{s}\",\"user\":{s}}}", .{
         opts.status, opts.version, opts.maintainer, pol, opts.pin_file, opts.sources_file, opts.suite, opts.sources_sha256 orelse try @import("setup.zig").sha256Hex(a, try @import("setup.zig").sources(a, opts.suite, "amd64")), opts.linger, opts.rex_version, opts.user orelse "null",
     });
