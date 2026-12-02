@@ -72,6 +72,15 @@ pub const install_script =
     \\
 ;
 
+/// After the source changes (another suite): apt's lists follow it now,
+/// not at the next daily refresh, so `vm upgrade` sees the suite's build.
+const refresh_script =
+    \\set -eu
+    \\export DEBIAN_FRONTEND=noninteractive
+    \\apt-get update -q -o DPkg::Lock::Timeout=300 >/dev/null
+    \\
+;
+
 const terminfo_script = "HOME=/root REX_AUTOSTART=0 /usr/bin/rex --autostart=false terminfo setup --system >/dev/null";
 
 const install_timeout_ms = 15 * 60 * 1000;
@@ -371,7 +380,7 @@ pub fn judge(a: Allocator, g: *Guest) !void {
         .kind = .sources,
         .label = "apt source",
         .from = if (std.mem.eql(u8, st.sources, "-")) null else if (st.suite.len > 0) try std.fmt.allocPrint(a, "suite {s}, differs", .{try clean(a, st.suite)}) else "differs",
-        .to = try std.fmt.allocPrint(a, "suite {s}, {s} ({s})", .{ if (g.channel_text.len > 0) g.channel_text else g.channel, arch, sources_path }),
+        .to = try std.fmt.allocPrint(a, "suite {s}, {s} ({s}), then apt-get update", .{ if (g.channel_text.len > 0) g.channel_text else g.channel, arch, sources_path }),
         .content = src,
     });
 
@@ -703,7 +712,10 @@ fn applyItem(ctx: *Context, c: *pve.Client, g: *Guest, it: Item) ![]const u8 {
         },
         .sources => {
             try edge.writeFile(c, id, .{ .path = sources_path, .mode = "0644", .owner = "root:root", .content = it.content });
-            return try std.fmt.allocPrint(a, "suite {s}", .{g.channel});
+            // An install later in this run refreshes the lists itself.
+            if (g.has(.package) != null) return try std.fmt.allocPrint(a, "suite {s}", .{g.channel});
+            try edge.run(c, id, "refreshing apt's lists", refresh_script, install_timeout_ms);
+            return try std.fmt.allocPrint(a, "suite {s}; apt's lists refreshed", .{g.channel});
         },
         .pin => {
             try edge.writeFile(c, id, .{ .path = pin_path, .mode = "0644", .owner = "root:root", .content = pin });
@@ -1052,6 +1064,6 @@ test "setUpNew: vm new's one step runs rex setup's steps and checks they converg
 test "the setup scripts are ASCII (the guest agent wedges on anything else)" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    for ([_][]const u8{ try probeScript(arena.allocator(), "user"), install_script, terminfo_script, user_write }) |s|
+    for ([_][]const u8{ try probeScript(arena.allocator(), "user"), install_script, refresh_script, terminfo_script, user_write }) |s|
         for (s) |b| try std.testing.expect(b < 0x80);
 }

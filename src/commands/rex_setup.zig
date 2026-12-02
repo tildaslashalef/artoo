@@ -167,7 +167,8 @@ pub const setup = struct {
         \\Steps per guest:
         \\  apt key, source and pin: Rex from pkgs.superlogical.com, never
         \\    Ubuntu's unrelated rex; the suite is rex.channel, or the guest's
-        \\    own with its Proxmox tag rex-preview, rex-snapshot or rex-stable
+        \\    own with its Proxmox tag rex-preview, rex-snapshot or rex-stable;
+        \\    a new source refreshes apt's lists (apt-get update)
         \\  install rex when it is missing or not Superlogical's (a guest on
         \\    Rex keeps its version; 'artoo vm upgrade' updates it)
         \\  linger for guests.user: sessions survive the last logout
@@ -311,12 +312,45 @@ test "rex setup -n: the guest's tag rex-snapshot chooses its suite over rex.chan
     defer g.deinit();
     try testing.expectEqual(testkit.Exit.ok, g.h.run(&root, "rex setup naboo -n"));
     try expectLines(g.h.stdout(), &.{
-        "naboo apt source  suite preview, differs → suite snapshot (tag rex-snapshot), amd64 (/etc/apt/sources.list.d/rex.sources)",
+        "naboo apt source  suite preview, differs → suite snapshot (tag rex-snapshot), amd64 (/etc/apt/sources.list.d/rex.sources), then apt-get update",
         "Dry run: nothing was sent.",
     });
     try testing.expectEqual(testkit.Exit.refused, g.h.run(&root, "rex setup hoth -y"));
     try expectLines(g.h.stderr(), &.{"hoth: its tags name two Rex channels (rex-stable, rex-snapshot); keep one — nothing was sent"});
     try testing.expectEqual(@as(usize, 0), g.srv.unused());
+}
+
+test "rex setup: another suite rewrites the source and refreshes apt's lists; the package waits for vm upgrade" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const list = "{\"data\":[{\"vmid\":201,\"name\":\"naboo\",\"status\":\"running\",\"tags\":\"artoo;rex;rex-snapshot\"}]}";
+    const ok = try agentOut(a, 0, "", "");
+    const pr = try profileRead(a, no_agents);
+    var g: testkit.Gateway = undefined;
+    try g.initRoutes(&.{
+        r("GET /api2/json/nodes/pve/qemu HTTP", list),
+        r("agent/ping", ok_ping),
+        r("agent/exec HTTP", pid),
+        r("exec-status", try agentOut(a, 0, try (setup_mod.Fixture{ .a = a }).out(), "")),
+        pr[0],
+        pr[1],
+        // the source, then apt-get update
+        r("agent/exec HTTP", pid),
+        r("exec-status", ok),
+        r("agent/exec HTTP", pid),
+        r("exec-status", ok),
+        // verify
+        r("GET /api2/json/nodes/pve/qemu HTTP", list),
+        r("agent/exec HTTP", pid),
+        r("exec-status", try agentOut(a, 0, try (setup_mod.Fixture{ .a = a, .suite = "snapshot" }).out(), "")),
+        pr[0],
+        pr[1],
+    });
+    defer g.deinit();
+    try testing.expectEqual(testkit.Exit.ok, g.h.run(&root, "rex setup naboo -y"));
+    try testing.expectEqual(@as(usize, 0), g.srv.unused());
+    try expectLines(g.h.stdout(), &.{ "naboo apt source  done  suite snapshot; apt's lists refreshed", "Rex is set up on naboo" });
 }
 
 test "rex setup: a set-up guest is nothing to change, exit 0" {
