@@ -3561,7 +3561,8 @@ it again continues.
   package), not Superlogical's Rex"), or without a running Rex on the
   workstation, the command refuses (exit 5); it never starts Rex. `vm
   rm` and `vm rename` skip their Rex step with a note then.
-- Each call of the CLI has 15 s, after which it is killed. The
+- Each call of the CLI has 15 s to finish its output, after which it is
+  killed (SIGKILL). The
   identification or a list that runs out counts as no running Rex. A
   write (`add`, `edit`, `remove`) that runs out is never retried: its
   step is unknown, and `rex hosts sync` stops there (exit 7, "check 'rex
