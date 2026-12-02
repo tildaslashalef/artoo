@@ -438,6 +438,23 @@ const SetOp = struct {
         op.digest = pve.str(op.config, "digest") orelse "";
     }
 
+    /// Proxmox stores tags sorted (and, by the datacenter's tag-style,
+    /// perhaps lower-cased): they are a set, not a string.
+    fn sameValue(key: Key, stored: []const u8, wanted: []const u8) bool {
+        if (key != .tags) return std.mem.eql(u8, stored, wanted);
+        return tagsWithin(stored, wanted) and tagsWithin(wanted, stored);
+    }
+
+    fn tagsWithin(xs: []const u8, ys: []const u8) bool {
+        var it = std.mem.tokenizeAny(u8, xs, ",; ");
+        outer: while (it.next()) |x| {
+            var jt = std.mem.tokenizeAny(u8, ys, ",; ");
+            while (jt.next()) |y| if (std.ascii.eqlIgnoreCase(x, y)) continue :outer;
+            return false;
+        }
+        return true;
+    }
+
     fn current(op: *SetOp, ctx: *Context, key: Key) !?[]const u8 {
         if (op.config != .object) return null;
         const v = op.config.object.get(@tagName(key)) orelse return null;
@@ -504,7 +521,7 @@ const SetOp = struct {
         var hot = false;
         for (op.wanted) |w| {
             const cur = try op.current(ctx, w.key);
-            if (cur != null and std.mem.eql(u8, cur.?, w.value)) continue;
+            if (cur != null and sameValue(w.key, cur.?, w.value)) continue;
             try real.append(a, w);
             hot = hot or w.key.hot();
             try changes.append(a, .{ .field = @tagName(w.key), .from = if (cur) |x| try k.clean(ctx, x) else null, .to = try k.clean(ctx, w.value) });
@@ -602,7 +619,7 @@ const SetOp = struct {
         op.config = try vms.storedConfig(a, ks);
         for (op.changes) |w| {
             const cur = try op.current(ctx, w.key) orelse return false;
-            if (!std.mem.eql(u8, cur, w.value)) return false;
+            if (!sameValue(w.key, cur, w.value)) return false;
         }
         var later: std.ArrayList([]const u8) = .empty;
         for (op.changes) |w| for (ks) |key| {
@@ -1788,6 +1805,14 @@ test "vm power: no-ops refused, stop needs the typed name, failed task exits 6" 
     try testing.expectEqual(@as(usize, 5), g.sent());
 }
 
+test "vm set: tags compare as a set (Proxmox sorts them, may lower-case them)" {
+    try testing.expect(SetOp.sameValue(.tags, "artoo;rex-snapshot;role-dev;tailnet", "artoo;role-dev;tailnet;rex-snapshot"));
+    try testing.expect(SetOp.sameValue(.tags, "artoo;web", "Web;artoo"));
+    try testing.expect(!SetOp.sameValue(.tags, "artoo;web", "artoo;web;db"));
+    try testing.expect(!SetOp.sameValue(.tags, "artoo;web;db", "artoo;web"));
+    try testing.expect(!SetOp.sameValue(.description, "a b", "b a"));
+}
+
 test "vm set: validated, digest-guarded PUT of changed keys only" {
     var g: testkit.Gateway = undefined;
     try g.init(&.{
@@ -1807,9 +1832,10 @@ test "vm set: validated, digest-guarded PUT of changed keys only" {
     defer g.deinit();
     try testing.expectEqual(Exit.usage, g.h.run(&root, "vm set web-01 bios=ovmf"));
     try testing.expectEqual(Exit.usage, g.h.run(&root, "vm set web-01 memory=lots"));
-    try testing.expectEqual(Exit.ok, g.h.run(&root, "vm set web-01 memory=4G cores=2 tags=artoo,web -y"));
+    // Proxmox stores the tags sorted: the fresh read's order differs.
+    try testing.expectEqual(Exit.ok, g.h.run(&root, "vm set web-01 memory=4G cores=2 tags=web,artoo -y"));
     try testing.expectEqualStrings("PUT /api2/json/nodes/pve/qemu/100/config HTTP/1.1", g.request(4));
-    try testing.expectEqualStrings("memory=4096&tags=artoo%3Bweb&digest=abc123", g.body(4));
+    try testing.expectEqualStrings("memory=4096&tags=web%3Bartoo&digest=abc123", g.body(4));
     const out = g.h.stdout();
     try testing.expect(std.mem.find(u8, out, "memory  2048 → 4096") != null);
     try testing.expect(std.mem.find(u8, out, "may stay pending until it restarts") != null);
