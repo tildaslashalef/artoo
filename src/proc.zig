@@ -3,6 +3,7 @@
 //! the environment.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -32,7 +33,9 @@ pub const Runner = struct {
     }
 
     /// As `run`, but a child that has not closed its output within `ms`
-    /// milliseconds is killed: `error.Timeout`.
+    /// milliseconds is killed (SIGKILL): `error.Timeout`. The deadline
+    /// covers the output; a child that closes both pipes and lives on is
+    /// still waited for.
     pub fn runFor(r: Runner, io: Io, arena: Allocator, argv: []const []const u8, stdin: ?[]const u8, ms: i64) TimedError!Result {
         const t: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } };
         return r.runFn(r.ctx, io, arena, argv, stdin, t.toDeadline(io));
@@ -72,8 +75,13 @@ fn runReal(_: ?*anyopaque, io: Io, arena: Allocator, argv: []const []const u8, s
     } else |err| switch (err) {
         error.EndOfStream => {},
         error.Canceled => return error.Canceled,
-        // The deferred kill ends the child.
-        error.Timeout => return error.Timeout,
+        error.Timeout => {
+            // The deferred kill sends only SIGTERM and then waits without
+            // a limit; a child that ignores it must not outlive the
+            // deadline. SIGKILL first, then that kill reaps it.
+            if (builtin.os.tag != .windows) if (child.id) |pid| std.posix.kill(pid, .KILL) catch {};
+            return error.Timeout;
+        },
         else => return error.Failed,
     }
     mr.checkAnyError() catch return error.Failed;
@@ -169,6 +177,10 @@ test "runFor: a child that does not finish by the deadline is killed: Timeout" {
     try testing.expectError(error.Timeout, r.runFor(testing.io, a.allocator(), &.{ "sleep", "30" }, null, 200));
     const took = start.durationTo(Io.Timestamp.now(testing.io, .awake));
     try testing.expect(took.toMilliseconds() < 10_000);
+    // One that ignores SIGTERM ends at the deadline too.
+    const start2 = Io.Timestamp.now(testing.io, .awake);
+    try testing.expectError(error.Timeout, r.runFor(testing.io, a.allocator(), &.{ "sh", "-c", "trap '' TERM; sleep 30" }, null, 200));
+    try testing.expect(start2.durationTo(Io.Timestamp.now(testing.io, .awake)).toMilliseconds() < 10_000);
     const ok = try r.runFor(testing.io, a.allocator(), &.{ "sh", "-c", "echo fine" }, null, 10_000);
     try testing.expectEqualStrings("fine\n", ok.stdout);
 }

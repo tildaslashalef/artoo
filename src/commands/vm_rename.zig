@@ -192,6 +192,9 @@ const RenameOp = struct {
     p: Pending = undefined,
     fp: []const u8 = "",
     ledger: exec.Ledger = .{},
+    /// The Rex host step, when its edit ran out of time: unknown, and
+    /// kept so when a later step stops the run.
+    rex_unknown: ?usize = null,
     /// False for verify's read: a finished rename leaves no trace of OLD.
     check_trace: bool = true,
     /// OLD's Rex host on this machine, when artoo recorded it.
@@ -629,7 +632,10 @@ const RenameOp = struct {
                 else => {
                     const why = ctx.diag orelse @errorName(err);
                     ctx.diag = null;
-                    l.set(i, if (err == error.OutcomeUnknown) .unknown else .failed, why);
+                    if (err == error.OutcomeUnknown) {
+                        l.set(i, .unknown, why);
+                        op.rex_unknown = i;
+                    } else l.set(i, .failed, why);
                     return why;
                 },
             };
@@ -678,7 +684,7 @@ const RenameOp = struct {
             const why = ctx.diag orelse @errorName(err);
             const unknown = err == error.OutcomeUnknown;
             const l = &op.ledger;
-            if (!unknown) for (l.steps.items, 0..) |s, i| if (s.state == .unknown) l.set(i, .failed, if (s.detail.len > 0) s.detail else why);
+            if (!unknown) for (l.steps.items, 0..) |s, i| if (s.state == .unknown and op.rex_unknown != i) l.set(i, .failed, if (s.detail.len > 0) s.detail else why);
             ctx.out.writeAll("\n") catch {};
             l.render(ctx.out, &ctx.ui) catch {};
             var done_n: usize = 0;
@@ -870,7 +876,7 @@ const RenameOp = struct {
             const w = o.watch_vm.?;
             return ctx.fail(error.Partial, "the watchdog {s} is {s}, so its step is pending ({s}'s Alloy still reports as {s}); start {s}", .{ w.name, if (w.running()) "not answering" else w.status, op.new, if (o.label.len > 0) try k.clean(ctx, o.label) else op.old, w.name });
         }
-        if (rex_failed) |why| return ctx.fail(error.Partial, "the Rex host {s} was not renamed ({s}); 'artoo rex hosts sync' replaces it with {s}", .{ op.rex.?.label, why, op.new });
+        if (rex_failed) |why| return ctx.fail(error.Partial, "the Rex host {s} {s} renamed ({s}); 'artoo rex hosts sync' replaces it with {s}", .{ op.rex.?.label, if (op.rex_unknown != null) "may not have been" else "was not", why, op.new });
     }
 
     /// The watchdog step: the probes re-rendered for the
@@ -1382,6 +1388,32 @@ test "vm rename: a failed Rex host rename fails only its step; the rest runs, ex
     try testing.expect(std.mem.find(u8, g.h.stdout(), "✓ set the hostname") != null);
     try testing.expect(std.mem.find(u8, g.h.stderr(), "the Rex host naboo was not renamed ('rex hosts edit' failed (exit 1): a host called hoth exists); 'artoo rex hosts sync' replaces it with hoth") != null);
     try testing.expectEqualStrings("{\"labels\":[\"naboo\"]}\n", try g.tmp.dir.readFileAlloc(testing.io, ".artoo/rex-hosts.json", a, .limited(1 << 16)));
+}
+
+test "vm rename: a Rex host edit that runs out of time stays unknown; the rest runs, exit 8" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var routes: std.ArrayList(R) = .empty;
+    try routes.appendSlice(a, try rexRenameRoutes(a));
+    routes.items.len -= 8;
+    var g: testkit.Gateway = undefined;
+    try g.initRoutes(routes.items);
+    defer g.deinit();
+    const rh = @import("rex_hosts.zig");
+    const exe = try rh.fakeRex(&g);
+    try g.tmp.dir.createDirPath(testing.io, ".artoo");
+    try g.tmp.dir.writeFile(testing.io, .{ .sub_path = ".artoo/rex-hosts.json", .data = "{\"labels\":[\"naboo\"]}\n" });
+    var fake: FakeRunner = .{ .arena = a };
+    try rh.expectVersion(&fake, exe);
+    try fake.expect(&.{ exe, "hosts", "list", "--json", "--autostart=false" }, null, .{ .stdout = try rh.listJson(a, &.{.{ .label = "naboo", .endpoints = &.{"ssh://artoo@naboo.lab.example.com"} }}) });
+    try fake.expect(&.{ exe, "hosts", "edit", "naboo", "--label", "hoth", "--endpoint", "ssh://artoo@hoth.lab.example.com", "--autostart=false" }, null, .{ .hang = true });
+    g.h.hooks.runner = fake.runner();
+    try testing.expectEqual(Exit.partial, g.h.run(&root, "vm rename naboo hoth -y --confirm naboo"));
+    try fake.done();
+    try testing.expect(std.mem.find(u8, g.h.stdout(), "✓ set the hostname") != null);
+    try testing.expect(std.mem.find(u8, g.h.stdout(), "? rename the Rex host  unknown  'rex hosts edit' did not finish within 15s") != null);
+    try testing.expect(std.mem.find(u8, g.h.stderr(), "the Rex host naboo may not have been renamed ('rex hosts edit' did not finish within 15s") != null);
 }
 
 test "vm rename: without a running Rex the Rex host step is skipped with a note" {
