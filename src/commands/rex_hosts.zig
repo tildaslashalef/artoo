@@ -221,8 +221,12 @@ const sync = struct {
         \\    not add is left alone; 'rex hosts remove LABEL', then sync again,
         \\    lets artoo manage it
         \\
-        \\The rex CLI is found on PATH (or in Rex for Mac). Without it, or
-        \\without a running Rex, the command refuses. It never starts Rex.
+        \\The rex CLI is found on PATH (or in Rex for Mac) and identified
+        \\first: Ubuntu's unrelated Perl rex is never run, any other must
+        \\answer 'rex version --json'. Without it, or without a running Rex,
+        \\the command refuses. It never starts Rex. Each call has 15s; a
+        \\write that runs out is unknown (exit 7): check 'rex hosts list',
+        \\then sync again.
     ;
     pub const examples = [_][]const u8{ "artoo rex hosts sync -n", "artoo rex hosts sync" };
 
