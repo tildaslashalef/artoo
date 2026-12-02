@@ -315,20 +315,29 @@ test "rex status: the apt source row follows the guest's tag rex-<channel>, else
     try testing.expectEqual(@as(usize, 0), g.srv.unused());
 }
 
-test "rex status: Superlogical's build its suite no longer offers warns with the upgrade, never fails" {
+test "rex status: Superlogical's build no apt source offers warns, naming the upgrade only to Rex's own candidate" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const user = "{\"server\":{\"running\":false},\"terminfo\":\"Ready\",\"skills\":[],\"agents\":[],\"errors\":[]}";
-    const pruned = try execStatus(a, 0, try state.sample(a, .{ .origin = "local", .candidate = "0.1.0~alpha.30", .user = user }));
+    const pruned = try execStatus(a, 0, try state.sample(a, .{ .origin = "local", .candidate = "0.1.0~alpha.30", .candidate_origin = "rex", .user = user }));
     const x = try extras(a);
     var g: testkit.Gateway = undefined;
     try g.init(&.{ ans(list), ans(ping), ans(pid), ans(pruned), x[0], x[1], x[2], x[3] });
     defer g.deinit();
     const r = root();
     try testing.expectEqual(Exit.ok, g.h.run(&r, "rex status naboo"));
-    try expectAll(g.h.stdout(), &.{"package      ▲ warning      0.1.0~alpha.23, no longer offered by Rex's repository; 'artoo vm upgrade naboo' installs 0.1.0~alpha.30\n"});
+    try expectAll(g.h.stdout(), &.{"package      ▲ warning      0.1.0~alpha.23, offered by no apt source (only dpkg knows it); 'artoo vm upgrade naboo' installs 0.1.0~alpha.30 from Rex's repository\n"});
     try testing.expectEqual(@as(usize, 0), g.srv.unused());
+
+    // Ubuntu's rex as the candidate (Rex's source gone): no upgrade named.
+    const other = try execStatus(a, 0, try state.sample(a, .{ .origin = "local", .candidate = "1.16.0-1", .candidate_origin = "other", .rex_priority = null, .other_priority = 500, .user = user }));
+    var g2: testkit.Gateway = undefined;
+    try g2.init(&.{ ans(list), ans(ping), ans(pid), ans(other), x[0], x[1], x[2], x[3] });
+    defer g2.deinit();
+    try testing.expectEqual(Exit.ok, g2.h.run(&r, "rex status naboo"));
+    try expectAll(g2.h.stdout(), &.{"package      ▲ warning      0.1.0~alpha.23, offered by no apt source (only dpkg knows it)\n"});
+    try testing.expect(std.mem.indexOf(u8, g2.h.stdout(), "vm upgrade") == null);
 }
 
 test "vm verify: a guest tagged rex gets rex status's rows, not checked without its agent" {
