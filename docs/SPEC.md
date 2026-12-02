@@ -3316,7 +3316,12 @@ right: a rerun on a set-up guest changes nothing and says so (exit 0,
 2. **apt source**: `/etc/apt/sources.list.d/rex.sources` (deb822, suite
    `rex.channel`, or the guest's own from its tag `rex-<channel>`
    (§18.2), which the plan names: `suite snapshot (tag rex-snapshot)`;
-   the guest's architecture).
+   the guest's architecture). Writing it runs `apt-get update` (waiting
+   up to 300 s for another apt run's lock), unless step 4 installs in the
+   same run (its install refreshes first): `vm upgrade`, which never
+   refreshes, then sees the new suite's build at once. An installed Rex
+   stays at its version until `vm upgrade`, which replaces it in place
+   (the same package).
 3. **apt pin**: `/etc/apt/preferences.d/rex`, exactly upstream's file
    (Rex's origin at 1001, every other origin at −1). Ubuntu's archive
    carries an unrelated `rex` (a Perl tool) that must never win.
