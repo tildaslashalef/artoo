@@ -2012,7 +2012,8 @@ strings, `cipassword` masked — and names the difference:
   without the agent: none is ok; pending keys warn, naming them (`memory
   4096 → 2048`) and `vm reboot VM` (`vm start VM` when stopped).
 - **`vm set VM`:** the fresh read verifies what was stored (§8.2 step 9);
-  a key that stays pending makes the result "configuration saved; memory
+  `tags` compare as a set, since Proxmox stores them sorted (and, by the
+  datacenter's tag style, perhaps lower-cased); a key that stays pending makes the result "configuration saved; memory
   2048 pending until restart" with `vm reboot VM`, not "applied". With
   `--reboot`, a running VM whose change stays pending is rebooted through
   Proxmox: the plan shows "status running → rebooted, if a change waits
