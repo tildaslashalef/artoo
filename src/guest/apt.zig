@@ -38,9 +38,12 @@ pub const unit = "artoo-upgrade.service";
 
 /// The single write: start `upgrade_script` as `unit`, `id` naming this
 /// run in `rc_file`. systemd-run returns once the unit has started; its
-/// exit code is whether it did.
-pub fn launchArgv(id: []const u8) [11][]const u8 {
-    return .{ "systemd-run", "--quiet", "--collect", "--unit=" ++ unit, "--description=artoo vm upgrade", "--property=RefuseManualStop=yes", "sh", "-c", upgrade_script, "artoo-upgrade", id };
+/// exit code is whether it did. `--expand-environment=no` (systemd 254)
+/// hands the script to `sh` as written: by default systemd expands
+/// `${…}` in the command line as in `ExecStart=`, emptying the script's
+/// own parameter expansions.
+pub fn launchArgv(id: []const u8) [12][]const u8 {
+    return .{ "systemd-run", "--quiet", "--collect", "--unit=" ++ unit, "--description=artoo vm upgrade", "--property=RefuseManualStop=yes", "--expand-environment=no", "sh", "-c", upgrade_script, "artoo-upgrade", id };
 }
 
 /// Install what the simulation listed, in `unit` (`$1` the run's id).
@@ -179,11 +182,22 @@ test "the upgrade script writes the files artoo reads" {
     try testing.expect(std.mem.find(u8, upgrade_script, " s=" ++ stage_file ++ " rc=" ++ rc_file ++ " ") != null);
     const argv = launchArgv("r1");
     try testing.expectEqualStrings("--unit=artoo-upgrade.service", argv[3]);
-    try testing.expectEqualStrings("r1", argv[10]);
+    try testing.expectEqualStrings("r1", argv[11]);
     const poll = try pollScript(testing.allocator, "r1");
     defer testing.allocator.free(poll);
     try testing.expect(std.mem.startsWith(u8, poll, "id='r1' rc=/run/artoo-upgrade.rc\nmine() { ["));
     try testing.expect(std.mem.find(u8, poll, "systemctl is-active --quiet artoo-upgrade.service && { tail -n 1 /run/artoo-upgrade.stage") != null);
+}
+
+test "systemd-run hands the upgrade script to sh unexpanded" {
+    const argv = launchArgv("r1");
+    // Without it systemd turns `${p%%.*}` and the like into empty strings.
+    try testing.expectEqualStrings("--expand-environment=no", argv[6]);
+    try testing.expectEqualStrings("sh", argv[7]);
+    try testing.expectEqualStrings("-c", argv[8]);
+    try testing.expectEqual(@as([*]const u8, upgrade_script.ptr), argv[9].ptr);
+    try testing.expect(std.mem.find(u8, argv[9], "printf '%s%% %s\\n' \"${p%%.*}\" \"$m\"") != null);
+    try testing.expect(std.mem.find(u8, argv[9], "$$") == null);
 }
 
 /// As printed on a 26.04 guest (2026-10-25), shortened, plus a security

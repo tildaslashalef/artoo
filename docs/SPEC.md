@@ -1902,7 +1902,10 @@ ordinary guest with `--all`.
     every process of its unit (`KillMode=control-group`), leaving dpkg
     half done. systemd refuses a second unit while one runs.
     `RefuseManualStop=yes` keeps needrestart (no exclusion for this unit)
-    from stopping and restarting apt.
+    from stopping and restarting apt. `--expand-environment=no` (systemd
+    254) hands the script to `sh` as written: systemd otherwise expands
+    `${…}` in the command as in `ExecStart=`, emptying the script's own
+    expansions.
   - Each run has an id (VMID and a clock value). When apt ends, the
     script writes the id, apt's exit code and, on failure, the log's last
     lines to `/run/artoo-upgrade.rc` (renamed into place); the file stays
