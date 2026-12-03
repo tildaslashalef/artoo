@@ -62,14 +62,22 @@ pub const upgrade_script =
 
 /// One look at run `id` (letters, digits and `-` only): its exit code
 /// and log tail from `rc_file` (exit 0); the stage line while the unit
-/// runs (exit 3); neither (exit 4) — the unit ended without writing this
-/// run's code, was stopped from outside, or has not started yet.
+/// runs (exit 3); neither (exit 4) — the unit is inactive without this
+/// run's code: it ended without writing it, was stopped from outside, or
+/// has not started yet. Exit 5 when systemd gave no answer: an upgrade
+/// that re-executes systemd (needrestart, a new systemd) leaves PID 1
+/// silent for a moment, which says nothing about the unit.
 pub fn pollScript(a: std.mem.Allocator, id: []const u8) ![]const u8 {
     return std.fmt.allocPrint(a,
         \\id='{s}' rc={s}
         \\mine() {{ [ "$(head -n 1 "$rc" 2>/dev/null)" = "$id" ] && tail -n +2 "$rc"; }}
         \\mine && exit 0
-        \\systemctl is-active --quiet {s} && {{ tail -n 1 {s} 2>/dev/null; exit 3; }}
+        \\st=$(systemctl show -p ActiveState --value {s} 2>/dev/null) || exit 5
+        \\case $st in
+        \\active|activating|deactivating|reloading|refreshing) tail -n 1 {s} 2>/dev/null; exit 3 ;;
+        \\inactive|failed) ;;
+        \\*) exit 5 ;;
+        \\esac
         \\mine && exit 0
         \\exit 4
     , .{ id, rc_file, unit, stage_file });
@@ -186,7 +194,8 @@ test "the upgrade script writes the files artoo reads" {
     const poll = try pollScript(testing.allocator, "r1");
     defer testing.allocator.free(poll);
     try testing.expect(std.mem.startsWith(u8, poll, "id='r1' rc=/run/artoo-upgrade.rc\nmine() { ["));
-    try testing.expect(std.mem.find(u8, poll, "systemctl is-active --quiet artoo-upgrade.service && { tail -n 1 /run/artoo-upgrade.stage") != null);
+    try testing.expect(std.mem.find(u8, poll, "systemctl show -p ActiveState --value artoo-upgrade.service 2>/dev/null) || exit 5\n") != null);
+    try testing.expect(std.mem.find(u8, poll, "|deactivating|reloading|refreshing) tail -n 1 /run/artoo-upgrade.stage 2>/dev/null; exit 3 ;;\ninactive|failed) ;;\n*) exit 5 ;;") != null);
 }
 
 test "systemd-run hands the upgrade script to sh unexpanded" {

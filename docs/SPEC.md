@@ -1913,11 +1913,13 @@ ordinary guest with `--all`.
     2 s, for its own run's code only. apt's status lines
     (`APT::Status-Fd`) via `/run/artoo-upgrade.stage` are the step's live
     detail (`42% Unpacking tmux (amd64)`, §4.4).
-  - Polls failing while the agent restarts are not errors. Unknown (exit
-    7; apt may keep running): the agent silent for 5 minutes, the unit
-    gone without this run's code (after three polls when systemd-run's
-    own answer was lost, as the unit may not be registered yet), or 30
-    minutes passing. apt failing is exit 6 with the log's last lines;
+  - Polls failing while the agent restarts are not errors, nor are polls
+    systemd does not answer (it re-executes during some upgrades:
+    needrestart, a new systemd); the unit's state is read with
+    `systemctl show -p ActiveState`. Unknown (exit 7; apt may keep
+    running): the agent silent for 5 minutes, the unit inactive without
+    this run's code three polls in a row (it may not be registered yet,
+    or its code not shown yet), or 30 minutes passing. apt failing is exit 6 with the log's last lines;
     systemd-run refusing (exit 6) started nothing.
 - **Verify:** a fresh simulation shows no unfinished dpkg package and no
   planned package still pending at its planned version (a version the
