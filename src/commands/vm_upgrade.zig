@@ -127,7 +127,7 @@ const UpgradeOp = struct {
         if (op.guard) |*g| try g.take(ctx, op.c, l);
         const i = try l.add(a, "apt-get upgrade");
         const id = try runId(ctx, vmid);
-        const confirmed = launch(ctx, op.c, vmid, id) catch |err| {
+        launch(ctx, op.c, vmid, id) catch |err| {
             l.set(i, if (err == error.OutcomeUnknown or err == error.Protocol) .unknown else .failed, "");
             return err;
         };
@@ -135,7 +135,7 @@ const UpgradeOp = struct {
             l.set(i, .unknown, try std.fmt.allocPrint(a, "started as {s}; 'artoo vm verify {s}' shows the result", .{ apt.unit, op.target }));
             return;
         }
-        const r = awaitApt(ctx, op.c, vmid, id, confirmed, l.noter(i)) catch |err| switch (err) {
+        const r = awaitApt(ctx, op.c, vmid, id, l.noter(i)) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => |e| return e,
             else => {
                 const why = ctx.diag orelse @errorName(err);
@@ -365,7 +365,7 @@ const UpgradeAllOp = struct {
         for (op.todo) |*g| {
             const vmid = g.vm.vmid;
             const id = try runId(ctx, vmid);
-            const confirmed = launch(ctx, op.c, vmid, id) catch |err| switch (err) {
+            launch(ctx, op.c, vmid, id) catch |err| switch (err) {
                 error.OutOfMemory, error.Canceled => |e| return e,
                 else => {
                     // A 2xx without a pid may still have started apt.
@@ -374,7 +374,7 @@ const UpgradeAllOp = struct {
                     continue;
                 },
             };
-            const r = awaitApt(ctx, op.c, vmid, id, confirmed, l.noter(g.step)) catch |err| switch (err) {
+            const r = awaitApt(ctx, op.c, vmid, id, l.noter(g.step)) catch |err| switch (err) {
                 error.OutOfMemory, error.Canceled => |e| {
                     l.set(g.step, .unknown, try std.fmt.allocPrint(a, "started as {s}; apt may still be running, log {s}", .{ apt.unit, log_file }));
                     return e;
@@ -503,40 +503,40 @@ fn runId(ctx: *Context, vmid: u32) ![]const u8 {
 }
 
 /// The single write: start apt as `apt.unit`. An error from systemd-run
-/// means nothing started; true when systemd-run confirmed the start,
-/// false when its answer was lost (the agent restarted under it) and
-/// `awaitApt` is to find the unit or its exit code.
-fn launch(ctx: *Context, c: *pve.Client, vmid: u32, id: []const u8) !bool {
+/// means nothing started. When its answer was lost (the agent restarted
+/// under it) `awaitApt` finds the unit or its exit code.
+fn launch(ctx: *Context, c: *pve.Client, vmid: u32, id: []const u8) !void {
     const argv = apt.launchArgv(id);
     const pid = try agent.start(c, vmid, &argv, null);
     const r = agent.wait(c, vmid, pid, "systemd-run", 60_000, null) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled => |e| return e,
         else => {
             ctx.diag = null;
-            return false;
+            return;
         },
     };
     if (!r.ok()) return ctx.fail(error.TaskFailed, "systemd-run did not start apt ({s}): {s}", .{
         if (r.code) |code| try std.fmt.allocPrint(ctx.arena, "exit {d}", .{code}) else "ended abnormally", try k.clean(ctx, lastLine(r.err)),
     });
-    return true;
 }
 
-/// Polls finding neither the unit nor this run's code before that is
-/// taken as final, when the start was not confirmed (it may not be
-/// registered yet).
+/// Polls in a row finding the unit inactive without this run's code
+/// before that is taken as final: a unit whose start was not confirmed
+/// may not be registered yet, and one that just ended gets time for its
+/// code to show.
 const unseen_polls = 3;
 
 /// Wait for run `id`'s exit code, its stage line as the step's detail.
 /// The agent may stop answering for a while (an upgraded
 /// `qemu-guest-agent` restarts): the run goes on in its own unit, and
-/// polls carry on. OutcomeUnknown past the deadline, when the agent stays
-/// away, or when the unit ended without this run's exit code.
-fn awaitApt(ctx: *Context, c: *pve.Client, vmid: u32, id: []const u8, confirmed: bool, note: exec.Note) !Ran {
+/// polls carry on, as they do while systemd itself does not answer (it
+/// re-executes during some upgrades). OutcomeUnknown past the deadline,
+/// when the agent stays away, or when the unit ended without this run's
+/// exit code.
+fn awaitApt(ctx: *Context, c: *pve.Client, vmid: u32, id: []const u8, note: exec.Note) !Ran {
     const script = try apt.pollScript(ctx.arena, id);
     const started = std.Io.Clock.awake.now(ctx.io);
     var answered = started;
-    var seen = confirmed;
     var unseen: usize = 0;
     while (true) {
         if (agent.sh(c, vmid, script, 60_000)) |r| switch (r.code orelse -1) {
@@ -549,16 +549,16 @@ fn awaitApt(ctx: *Context, c: *pve.Client, vmid: u32, id: []const u8, confirmed:
             },
             3 => {
                 answered = std.Io.Clock.awake.now(ctx.io);
-                seen = true;
+                unseen = 0;
                 const t = std.mem.trim(u8, r.out, " \t\r\n");
                 if (t.len > 0) note.say(try ui.text.sanitize(ctx.arena, lastLine(t), .line));
             },
             4 => {
                 answered = std.Io.Clock.awake.now(ctx.io);
                 unseen += 1;
-                if (seen or unseen >= unseen_polls) return ctx.fail(error.OutcomeUnknown, "{s} ended without an exit code", .{apt.unit});
+                if (unseen >= unseen_polls) return ctx.fail(error.OutcomeUnknown, "{s} ended without an exit code", .{apt.unit});
             },
-            // Not an answer about apt (the shell or systemctl failing).
+            // Not an answer about apt: systemd silent (5), or the shell failing.
             else => {},
         } else |err| switch (err) {
             error.OutOfMemory, error.Canceled => |e| return e,
@@ -998,6 +998,29 @@ test "vm upgrade: the guest agent restarting under apt (an upgraded qemu-guest-a
     try expectAll(g.h.stderr(), &.{"  · apt-get upgrade  80% Configuring qemu-guest-agent (amd64)\n"});
 }
 
+test "vm upgrade: systemd not answering while it re-executes, then an ended unit whose code shows a poll later, is done" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const one = try execStatus(a, 0, "lists 1000\nnow 1100\nInst systemd [259.8] (259.9 Ubuntu:26.04/resolute-updates [amd64])\n", "");
+    var g: testkit.Gateway = undefined;
+    try g.init(&[_]B{
+        ans(list_body), ans(ping_body), ans(pid_body), ans(one),
+        ans(pid_body), ans(try execStatus(a, 0, "", "")), // systemd-run started the unit
+        ans(pid_body), ans(try execStatus(a, 3, "90% Configuring systemd (amd64)\n", "")),
+        ans(pid_body), ans(try execStatus(a, 5, "", "")), // PID 1 re-executing: no answer
+        ans(pid_body), ans(try execStatus(a, 4, "", "")), // inactive, its code not seen yet
+        ans(pid_body), ans(try ended(a, 0, "")),
+        ans(pid_body), ans(try execStatus(a, 0, "lists 1000\nnow 1200\n", "")), // verify
+        ans(pid_body), ans(try execStatus(a, 0, "no\n", "")),
+    });
+    defer g.deinit();
+    const root = cli.group("artoo", "t", &.{@import("vm.zig").group});
+    try testing.expectEqual(Exit.ok, g.h.run(&root, "vm upgrade naboo -y"));
+    try testing.expectEqual(@as(usize, 0), g.srv.unused());
+    try expectAll(g.h.stdout(), &.{ "✓ apt-get upgrade  done", "✓ 1 package upgraded on naboo; no reboot needed\n" });
+}
+
 test "vm upgrade: an interrupted dpkg refuses, is skipped by --all and fails verification; a unit ended without a code is unknown; systemd-run refusing started nothing" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -1011,7 +1034,7 @@ test "vm upgrade: an interrupted dpkg refuses, is skipped by --all and fails ver
         ans(list_body), ans(ping_body), ans(pid_body), ans(broken), // refused
         ans(all_list), ans(ping_body), ans(pid_body), ans(broken), ans(ping_body), ans(pid_body), ans(none), ans(ping_body), ans(pid_body), ans(none), // --all: hoth skipped
         ans(list_body), ans(ping_body), ans(pid_body), ans(one), ans(pid_body), ans(try execStatus(a, 0, "", "")), ans(pid_body), ans(try ended(a, 0, "")), ans(pid_body), ans(after), // dpkg left one
-        ans(list_body), ans(ping_body), ans(pid_body), ans(one), ans(pid_body), ans(try execStatus(a, 0, "", "")), ans(pid_body), ans(try execStatus(a, 4, "", "")), // the unit ended, no code
+        ans(list_body), ans(ping_body), ans(pid_body), ans(one), ans(pid_body), ans(try execStatus(a, 0, "", "")), ans(pid_body), ans(try execStatus(a, 4, "", "")), ans(pid_body), ans(try execStatus(a, 4, "", "")), ans(pid_body), ans(try execStatus(a, 4, "", "")), // the unit ended, no code
         ans(list_body), ans(ping_body), ans(pid_body), ans(one), ans(pid_body), ans(try execStatus(a, 1, "", "Failed to start transient service unit: Unit artoo-upgrade.service was already loaded or has a fragment file.\n")), // one already runs
     });
     defer g.deinit();
