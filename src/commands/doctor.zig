@@ -15,7 +15,7 @@ const pve = @import("../pve/client.zig");
 const cf = @import("../cloudflare/client.zig");
 const ts = @import("../tailscale/client.zig");
 const vms = @import("../pve/vm.zig");
-const template = @import("template.zig");
+const ts_cmd = @import("ts.zig");
 const version = @import("build_options").version;
 
 const Context = app.Context;
@@ -47,9 +47,10 @@ pub const doctor = struct {
         \\and never prints a secret.
         \\
         \\With --connect it also calls each service with the stored credentials,
-        \\read-only: UniFi (API info), Proxmox (version), Cloudflare (token check
-        \\and zone lookup) and Tailscale (OAuth token exchange and the scopes it
-        \\grants).
+        \\read-only: UniFi (API info), Proxmox (version, and its guest list),
+        \\Cloudflare (token check and zone lookup) and Tailscale (OAuth token
+        \\exchange, the scopes it grants and the tags the client owns; a
+        \\missing guest tag warns only when a guest may join the tailnet).
     ;
     pub const flags = [_]cli.Flag{.{ .long = "connect", .short = 'c', .help = "Also call each API with the stored credentials (read-only)" }};
     pub const examples = [_][]const u8{ "artoo doctor", "artoo doctor --connect" };
@@ -103,17 +104,23 @@ pub const doctor = struct {
                 ctx.busy("probing UniFi", .{});
                 try probeUnifi(&r);
             } else try r.add("unifi", .not_checked, "{s}", .{if (cfg_ok) "no UniFi API key stored" else "config unusable"});
+            var pve_ok = false;
             if (cfg_ok and have_pve) {
                 ctx.busy("probing Proxmox", .{});
-                try probePve(&r);
+                pve_ok = try probePve(&r);
             } else try r.add("pve", .not_checked, "{s}", .{if (cfg_ok) "no Proxmox token stored" else "config unusable"});
             if (cfg_ok and have_cf) {
                 ctx.busy("probing Cloudflare", .{});
                 try probeCloudflare(&r);
             } else try r.add("cloudflare", .not_checked, "{s}", .{if (cfg_ok) "no Cloudflare token stored" else "config unusable"});
             if (cfg_ok and have_ts) {
+                // Which guests may join decides whether the guest tags are needed.
+                const guests = if (pve_ok) blk: {
+                    ctx.busy("reading Proxmox's guests", .{});
+                    break :blk try tailnetGuests(ctx);
+                } else null;
                 ctx.busy("probing Tailscale", .{});
-                try probeTailscale(&r, if (have_pve) try tailnetGuests(ctx) else null);
+                try probeTailscale(&r, guests);
             } else try r.add("tailscale", .not_checked, "{s}", .{if (cfg_ok) "no Tailscale OAuth client set up" else "config unusable"});
             if (cfg_ok and have_ts_policy) {
                 ctx.busy("probing the Tailscale policy client", .{});
@@ -249,12 +256,20 @@ fn probeUnifi(r: *Report) !void {
     try r.add("unifi", .ok, "{s}: Network Application {s}", .{ c.base, i.applicationVersion });
 }
 
-fn probePve(r: *Report) !void {
+/// True when Proxmox answered.
+fn probePve(r: *Report) !bool {
     const ctx = r.ctx;
-    var c = pve.Client.open(ctx) catch |err| return probeFailed(r, "pve", err);
+    var c = pve.Client.open(ctx) catch |err| {
+        try probeFailed(r, "pve", err);
+        return false;
+    };
     defer c.deinit();
-    const v = c.version() catch |err| return probeFailed(r, "pve", err);
+    const v = c.version() catch |err| {
+        try probeFailed(r, "pve", err);
+        return false;
+    };
     try r.add("pve", .ok, "{s}: Proxmox VE {s}", .{ c.base, v.version });
+    return true;
 }
 
 /// The zone, then the account token's status and expiry.
@@ -277,14 +292,14 @@ const ts_scopes = [_]struct { []const u8, []const u8 }{
     .{ "policy_file:read", "policy" },
 };
 
-/// The guests `ts join` may enroll (tagged `tailnet`, not templates), or
-/// null when Proxmox cannot be read.
+/// The guests `ts join` would enroll (`ts_cmd.joinable`), or null when
+/// Proxmox cannot be read.
 fn tailnetGuests(ctx: *Context) !?[]const []const u8 {
     var c = pve.Client.open(ctx) catch |err| return unread(ctx, err);
     defer c.deinit();
     const list = vms.list(&c) catch |err| return unread(ctx, err);
     var out: std.ArrayList([]const u8) = .empty;
-    for (list) |v| if (!v.template and template.taggedWith(v.tags, "tailnet")) try out.append(ctx.arena, v.name);
+    for (list) |v| if (v.name.len > 0 and ts_cmd.joinable(v)) try out.append(ctx.arena, v.name);
     return out.items;
 }
 
@@ -296,9 +311,9 @@ fn unread(ctx: *Context, err: anyerror) !?[]const []const u8 {
 
 /// The token exchange, then the granted scopes against `ts_scopes`
 /// (the response's `scope`; its tags are not reported there). The
-/// router's tag is always needed; `tailscale.guest_tags` only when a
-/// guest is tagged `tailnet` (`guests`), or when that is not known
-/// (null: Proxmox unread).
+/// router's tag is always needed; a missing `tailscale.guest_tags` entry
+/// is warned about when a guest may join (`guests`), or when that is not
+/// known (null: Proxmox unread).
 fn probeTailscale(r: *Report, guests: ?[]const []const u8) !void {
     const ctx = r.ctx;
     var c = ts.Client.open(ctx, .main) catch |err| return probeFailed(r, "tailscale", err);
@@ -312,40 +327,56 @@ fn probeTailscale(r: *Report, guests: ?[]const []const u8) !void {
     for (have) |h| if (std.mem.eql(u8, h, "policy_file") or std.mem.eql(u8, h, "all"))
         return r.add("tailscale", .failed, "token granted: {s}; the main client may write the policy ({s}) — give it policy_file:read only and keep policy writes to the policy client", .{ granted, h });
     const cfg = try ctx.config();
-    // The router's tag, and every guest tag `ts join` may use when a
-    // guest can join at all.
+    // The router's tag always; the guest tags `ts join` and `ts device
+    // tag` use. With no guest that may join (`guests` empty) a missing
+    // guest tag is noted, not warned about: only `ts device tag` would
+    // need it.
     const router_tag = @import("../tailscale/tailnet.zig").router_tag;
     const guest_tags = try config.tsTags(ctx.arena, cfg.tailscale.guest_tags);
     const need_guest_tags = if (guests) |g| g.len > 0 else true;
-    var want: std.ArrayList([]const u8) = .empty;
-    try want.append(ctx.arena, router_tag);
-    if (need_guest_tags) try want.appendSlice(ctx.arena, guest_tags);
-    const want_text = try std.mem.join(ctx.arena, ", ", want.items);
-    const not_needed = if (need_guest_tags or guest_tags.len == 0) "" else "; guest tags not needed (no guest tagged tailnet)";
+    const optional_note = "needed only to join a guest tagged tailnet (none is) or for 'ts device tag'";
     // The documented token response names scopes, not tags: then the
     // client's tags are checked when a key is created (an unowned tag is
     // refused there, before anything reaches a guest).
-    var tags_missing: std.ArrayList(u8) = .empty;
+    var hard: std.ArrayList([]const u8) = .empty; // missing, warned about
+    var soft: std.ArrayList([]const u8) = .empty; // missing guest tags nobody joins with
+    var granted_tags: std.ArrayList([]const u8) = .empty;
     const tags = if (c.tags) |owned| blk: {
         var guest_tag_missing = false;
-        for (want.items) |t| {
+        var all: std.ArrayList([]const u8) = .empty;
+        try all.append(ctx.arena, router_tag);
+        try all.appendSlice(ctx.arena, guest_tags);
+        for (all.items, 0..) |t, i| {
             var has = false;
             for (owned) |o| has = has or std.mem.eql(u8, o, t);
-            if (has) continue;
-            try tags_missing.print(ctx.arena, "{s}{s}", .{ if (tags_missing.items.len > 0) ", " else "", t });
-            guest_tag_missing = guest_tag_missing or !std.mem.eql(u8, t, router_tag);
+            if (has) {
+                try granted_tags.append(ctx.arena, t);
+            } else if (i == 0 or need_guest_tags) {
+                try hard.append(ctx.arena, t);
+                guest_tag_missing = guest_tag_missing or i > 0;
+            } else try soft.append(ctx.arena, t);
         }
         // Who needs a missing guest tag, when that is known.
         const who = if (guest_tag_missing and guests != null)
             try std.fmt.allocPrint(ctx.arena, " (for the guests tagged tailnet: {s})", .{try std.mem.join(ctx.arena, ", ", guests.?)})
         else
             "";
-        break :blk if (tags_missing.items.len > 0)
-            try std.fmt.allocPrint(ctx.arena, "tags missing: {s}{s}{s}", .{ tags_missing.items, who, not_needed })
+        const head = if (hard.items.len > 0)
+            try std.fmt.allocPrint(ctx.arena, "tags missing: {s}{s}", .{ try std.mem.join(ctx.arena, ", ", hard.items), who })
         else
-            try std.fmt.allocPrint(ctx.arena, "tags granted: {s}{s}", .{ want_text, not_needed });
-    } else try std.fmt.allocPrint(ctx.arena, "tags not reported by Tailscale; the client needs {s}{s}", .{ want_text, not_needed });
-    if (missing.items.len > 0 or tags_missing.items.len > 0) return r.add("tailscale", .warning, "token granted: {s}{s}{s}; {s}", .{ granted, if (missing.items.len > 0) "; missing: " else "", missing.items, tags });
+            try std.fmt.allocPrint(ctx.arena, "tags granted: {s}", .{try std.mem.join(ctx.arena, ", ", granted_tags.items)});
+        break :blk if (soft.items.len > 0)
+            try std.fmt.allocPrint(ctx.arena, "{s}; {s} not owned, {s}", .{ head, try std.mem.join(ctx.arena, ", ", soft.items), optional_note })
+        else
+            head;
+    } else blk: {
+        if (need_guest_tags or guest_tags.len == 0) {
+            const want = try std.mem.join(ctx.arena, ", ", try std.mem.concat(ctx.arena, []const u8, &.{ &.{router_tag}, guest_tags }));
+            break :blk try std.fmt.allocPrint(ctx.arena, "tags not reported by Tailscale; the client needs {s}", .{want});
+        }
+        break :blk try std.fmt.allocPrint(ctx.arena, "tags not reported by Tailscale; the client needs {s}; {s} {s}", .{ router_tag, try std.mem.join(ctx.arena, ", ", guest_tags), optional_note });
+    };
+    if (missing.items.len > 0 or hard.items.len > 0) return r.add("tailscale", .warning, "token granted: {s}{s}{s}; {s}", .{ granted, if (missing.items.len > 0) "; missing: " else "", missing.items, tags });
     try r.add("tailscale", .ok, "token granted: {s}; tailnet {s}; {s}", .{ granted, c.shownName() orelse "name not known", tags });
 }
 
@@ -509,7 +540,7 @@ fn tailscaleRow(f: *@import("../testkit.zig").Gateway) !struct { []const u8, []c
     return error.TestUnexpectedResult;
 }
 
-test "doctor --connect: guest tags are needed only when a guest is tagged tailnet, and the warning names those guests" {
+test "doctor --connect: a missing guest tag warns only when a guest may join, and names those guests" {
     const base = [_]@import("../testkit.zig").Gateway.FakeServer.Route{
         .{ .match = "/v1/info", .behavior = .{ .respond = .{ .body = "{\"applicationVersion\":\"10.6.106\"}" } } },
         .{ .match = "/version", .behavior = .{ .respond = .{ .body = "{\"data\":{\"version\":\"9.2.21\"}}" } } },
@@ -521,19 +552,19 @@ test "doctor --connect: guest tags are needed only when a guest is tagged tailne
     {
         var f: @import("../testkit.zig").Gateway = undefined;
         try f.initRoutes(&(base ++ [_]@import("../testkit.zig").Gateway.FakeServer.Route{
-            // A template tagged tailnet joins nothing.
-            .{ .match = "GET /api2/json/nodes/pve/qemu ", .behavior = .{ .respond = .{ .body = "{\"data\":[{\"vmid\":205,\"name\":\"naboo\",\"status\":\"running\",\"tags\":\"artoo\"},{\"vmid\":9000,\"name\":\"tpl\",\"template\":1,\"tags\":\"artoo;tailnet\"}]}" } } },
+            // None of these may join: untagged, a template, the edge, not an artoo guest.
+            .{ .match = "GET /api2/json/nodes/pve/qemu ", .behavior = .{ .respond = .{ .body = "{\"data\":[{\"vmid\":205,\"name\":\"naboo\",\"status\":\"running\",\"tags\":\"artoo\"},{\"vmid\":9000,\"name\":\"tpl\",\"template\":1,\"tags\":\"artoo;tailnet\"},{\"vmid\":200,\"name\":\"bespin\",\"status\":\"running\",\"tags\":\"artoo;role-edge;tailnet\"},{\"vmid\":206,\"name\":\"hoth\",\"status\":\"running\",\"tags\":\"tailnet\"}]}" } } },
         }));
         defer f.deinit();
         try f.tailscaleConfig("");
         const st, const detail = try tailscaleRow(&f);
         try testing.expectEqualStrings("ok", st);
-        try testing.expect(std.mem.endsWith(u8, detail, "tags granted: tag:lab-router; guest tags not needed (no guest tagged tailnet)"));
+        try testing.expect(std.mem.endsWith(u8, detail, "tags granted: tag:lab-router; tag:lab-guest not owned, needed only to join a guest tagged tailnet (none is) or for 'ts device tag'"));
     }
     {
         var f: @import("../testkit.zig").Gateway = undefined;
         try f.initRoutes(&(base ++ [_]@import("../testkit.zig").Gateway.FakeServer.Route{
-            .{ .match = "GET /api2/json/nodes/pve/qemu ", .behavior = .{ .respond = .{ .body = "{\"data\":[{\"vmid\":205,\"name\":\"naboo\",\"status\":\"running\",\"tags\":\"artoo;tailnet\"},{\"vmid\":206,\"name\":\"hoth\",\"status\":\"stopped\",\"tags\":\"tailnet\"}]}" } } },
+            .{ .match = "GET /api2/json/nodes/pve/qemu ", .behavior = .{ .respond = .{ .body = "{\"data\":[{\"vmid\":205,\"name\":\"naboo\",\"status\":\"running\",\"tags\":\"artoo;tailnet\"},{\"vmid\":206,\"name\":\"hoth\",\"status\":\"stopped\",\"tags\":\"artoo;tailnet\"},{\"vmid\":200,\"name\":\"bespin\",\"status\":\"running\",\"tags\":\"artoo;role-edge;tailnet\"}]}" } } },
         }));
         defer f.deinit();
         try f.tailscaleConfig("");
@@ -552,6 +583,20 @@ test "doctor --connect: guest tags are needed only when a guest is tagged tailne
         const st, const detail = try tailscaleRow(&f);
         try testing.expectEqualStrings("warning", st);
         try testing.expect(std.mem.endsWith(u8, detail, "tags missing: tag:lab-guest"));
+    }
+    {
+        // Proxmox failed its own probe: its guests are not read (no second
+        // wait for it); every guest tag counts.
+        var routes = base;
+        routes[1] = .{ .match = "/version", .behavior = .{ .respond = .{ .status = 500, .body = "{\"data\":null}" } } };
+        var f: @import("../testkit.zig").Gateway = undefined;
+        try f.initRoutes(&routes);
+        defer f.deinit();
+        try f.tailscaleConfig("");
+        const st, const detail = try tailscaleRow(&f);
+        try testing.expectEqualStrings("warning", st);
+        try testing.expect(std.mem.endsWith(u8, detail, "tags missing: tag:lab-guest"));
+        for (f.srv.received) |req| if (req) |q| try testing.expect(std.mem.find(u8, q, "/qemu") == null);
     }
 }
 
