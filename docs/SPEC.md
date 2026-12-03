@@ -3096,11 +3096,16 @@ that invocation only.
 | `policy_file:read` (+ `devices:core:read`, `devices:posture_attributes:read`, which it requires) | show, validate and preview the policy |
 
 `doctor --connect` reports the granted scopes (the token response's
-`scope`) against this table, and compares `tag:lab-router` plus
-`tailscale.guest_tags` with the token response's `tags` when present.
-The documented response names scopes only; then doctor says which tags
-the client needs, and Tailscale refuses an unowned tag when a key is
-created (400, before anything reaches a guest).
+`scope`) against this table, and compares the tags the client needs
+with the token response's `tags` when present: `tag:lab-router` always,
+`tailscale.guest_tags` only when a guest (not a template) is tagged
+`tailnet`, as `ts join` takes no other. With none, the row notes "guest
+tags not needed (no guest tagged tailnet)" and a missing guest tag is no
+warning; a missing guest tag names the guests tagged `tailnet`. When
+Proxmox cannot be read, every guest tag counts. The documented response
+names scopes only; then doctor says which tags the client needs, and
+Tailscale refuses an unowned tag when a key is created (400, before
+anything reaches a guest).
 
 Protection model: a leaked secret can add tagged devices, approve routes
 and rename or remove devices, but cannot change who may reach what.
