@@ -714,7 +714,7 @@ test "vm upgrade: plan from the simulation, apt once with its live stage, verifi
     try testing.expect(std.mem.startsWith(u8, g.body(2), "command=sh&command=-c&command=echo%20%22lists%20"));
     // apt runs in its own unit, not under the guest agent it may upgrade,
     // and needrestart may not restart that unit (a second apt run).
-    try testing.expect(std.mem.startsWith(u8, g.body(4), "command=systemd-run&command=--quiet&command=--collect&command=--unit%3Dartoo-upgrade.service&command=--description%3Dartoo%20vm%20upgrade&command=--property%3DRefuseManualStop%3Dyes&command=sh&command=-c&command=export%20DEBIAN_FRONTEND%3Dnoninteractive%20NEEDRESTART_MODE%3Da"));
+    try testing.expect(std.mem.startsWith(u8, g.body(4), "command=systemd-run&command=--quiet&command=--collect&command=--unit%3Dartoo-upgrade.service&command=--description%3Dartoo%20vm%20upgrade&command=--property%3DRefuseManualStop%3Dyes&command=--expand-environment%3Dno&command=sh&command=-c&command=export%20DEBIAN_FRONTEND%3Dnoninteractive%20NEEDRESTART_MODE%3Da"));
     try testing.expect(std.mem.find(u8, g.body(4), "&command=artoo-upgrade&command=205-") != null);
     // The poll asks for this run's code only.
     try testing.expect(std.mem.startsWith(u8, g.body(6), "command=sh&command=-c&command=id%3D%27205-"));
