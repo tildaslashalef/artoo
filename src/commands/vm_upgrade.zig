@@ -186,7 +186,11 @@ const UpgradeOp = struct {
             }) catch "; reboot pending";
         } else "; no reboot needed";
         const snap = if (op.guard) |*g| g.doneSuffix(a) else "";
-        return std.fmt.allocPrint(a, "{f} upgraded on {s}{s}{s}", .{ ui.values.count(n, "package"), op.target, rest, snap }) catch "upgraded";
+        const rex = if (op.vm) |v| (if (rexUpgraded(v, op.pending))
+            std.fmt.allocPrint(a, "; Rex's server keeps its old version until 'artoo rex restart {s}'", .{op.target}) catch ""
+        else
+            "") else "";
+        return std.fmt.allocPrint(a, "{f} upgraded on {s}{s}{s}{s}", .{ ui.values.count(n, "package"), op.target, rest, rex, snap }) catch "upgraded";
     }
 };
 
@@ -482,9 +486,23 @@ const UpgradeAllOp = struct {
             std.fmt.allocPrint(a, "{s}; reboot state unknown on {s}", .{ pending, std.mem.join(a, ", ", unsure.items) catch "" }) catch pending
         else
             pending;
-        return std.fmt.allocPrint(a, "{f} upgraded on {f}{s}", .{ ui.values.count(op.packages(), "package"), ui.values.count(op.todo.len, "guest"), rest }) catch "upgraded";
+        var rex: std.ArrayList([]const u8) = .empty;
+        for (op.todo) |g| if (g.upgraded and rexUpgraded(g.vm, g.pending)) rex.append(a, g.name) catch {};
+        const rex_note = if (rex.items.len > 0)
+            std.fmt.allocPrint(a, "; Rex upgraded on {s}: its server keeps the old version until 'artoo rex restart'", .{std.mem.join(a, ", ", rex.items) catch ""}) catch ""
+        else
+            "";
+        return std.fmt.allocPrint(a, "{f} upgraded on {f}{s}{s}", .{ ui.values.count(op.packages(), "package"), ui.values.count(op.todo.len, "guest"), rest, rex_note }) catch "upgraded";
     }
 };
+
+/// A guest tagged `rex` whose upgrade included Rex: its running server
+/// keeps the old version until `rex restart`.
+fn rexUpgraded(v: vms.Vm, p: apt.Pending) bool {
+    if (!rex_guest.tagged(v)) return false;
+    for (p.packages) |pk| if (std.mem.eql(u8, pk.name, "rex")) return true;
+    return false;
+}
 
 fn pad(a: std.mem.Allocator, n: usize) ![]const u8 {
     const b = try a.alloc(u8, n);
@@ -1104,6 +1122,28 @@ test "vm upgrade: a lost systemd-run answer and no unit after the grace is unkno
     try testing.expectEqual(Exit.unknown, g.h.run(&root, "vm upgrade naboo -y"));
     try expectAll(g.h.stderr(), &.{"outcome unknown (/run/artoo-upgrade.rc holds no exit code)"});
     try testing.expectEqual(@as(usize, 0), g.srv.unused());
+}
+
+test "vm upgrade: an upgrade of Rex on a guest tagged rex names 'rex restart' in the result" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rex_list = "{\"data\":[{\"vmid\":205,\"name\":\"naboo\",\"status\":\"running\",\"tags\":\"artoo;rex\"}]}";
+    const one = try execStatus(a, 0, "lists 1000\nnow 1100\nInst rex [0.1.0~alpha.23] (0.1.0~alpha.24 pkgs.superlogical.com [amd64])\n", "");
+    const off = try execStatus(a, 0, "{\"server\":{\"running\":false},\"agents\":[],\"errors\":[]}", "");
+    var g: testkit.Gateway = undefined;
+    try g.init(&[_]B{
+        ans(rex_list), ans(ping_body), ans(pid_body), ans(one), ans(pid_body), ans(off),
+        ans(pid_body), ans(try execStatus(a, 0, "", "")), // systemd-run
+        ans(pid_body), ans(try ended(a, 0, "")),
+        ans(pid_body), ans(try execStatus(a, 0, "lists 1000\nnow 1200\n", "")), // verify
+        ans(pid_body), ans(try execStatus(a, 0, "no\n", "")),
+    });
+    defer g.deinit();
+    const root = cli.group("artoo", "t", &.{@import("vm.zig").group});
+    try testing.expectEqual(Exit.ok, g.h.run(&root, "vm upgrade naboo -y"));
+    try testing.expectEqual(@as(usize, 0), g.srv.unused());
+    try expectAll(g.h.stdout(), &.{"✓ 1 package upgraded on naboo; no reboot needed; Rex's server keeps its old version until 'artoo rex restart naboo'\n"});
 }
 
 test "vm upgrade: the plan names the agents at work on a guest tagged rex, and goes ahead" {

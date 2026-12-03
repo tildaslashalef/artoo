@@ -246,6 +246,26 @@ pub fn parse(a: std.mem.Allocator, out: []const u8) !State {
     return std.json.parseFromSliceLeaky(State, a, std.mem.trim(u8, out, " \t\r\n"), .{ .ignore_unknown_fields = true });
 }
 
+/// As the guest user: the server alone, as `Server` (`{"running": true}`
+/// with no version when its socket exists but does not answer).
+const user_server =
+    \\sock="$XDG_RUNTIME_DIR/rex/server.sock"
+    \\if srv=$(rex server status --json 2>/dev/null) && [ -n "$srv" ]; then
+    \\  printf '%s' "$srv" | jq -c '{running: true, version: (.rex_version // ""), sessions: (.session_count // 0)}' || echo '{"running":true}'
+    \\elif [ -S "$sock" ]; then echo '{"running":true}'
+    \\else echo '{"running":false}'
+    \\fi
+;
+
+/// The guest user's Rex server: whether it runs, and which version. A
+/// read that fails is an error.
+pub fn server(ctx: *Context, c: *pve.Client, vmid: u32, user: []const u8) !Server {
+    const r = try agent.sh(c, vmid, try guest.asUser(ctx.arena, user, user_server), 60_000);
+    if (!r.ok()) return ctx.fail(error.TaskFailed, "the server read exited {?d}", .{r.code});
+    return std.json.parseFromSliceLeaky(Server, ctx.arena, std.mem.trim(u8, r.out, " \t\r\n"), .{ .ignore_unknown_fields = true }) catch
+        ctx.fail(error.Protocol, "the server read printed no status: {s}", .{try k.clean(ctx, firstLine(if (r.out.len > 0) r.out else r.err))});
+}
+
 /// The agents on a guest for the reboot guard, one per
 /// terminal. A server that is not running has none; a status that cannot
 /// be read is an error (the caller skips the guest).
@@ -386,7 +406,7 @@ pub fn checks(ctx: *Context, st: State, v: vms.Vm) ![]const Check {
     try out.append(a, if (!u.server.running)
         .{ .name = "server", .status = .warning, .detail = "not running (it starts with the first session)" }
     else if (u.server.version.len > 0 and !try sameVersion(a, u.server.version, installed))
-        .{ .name = "server", .status = .warning, .detail = try std.fmt.allocPrint(a, "runs {s}; {s} once it stops", .{ try k.clean(ctx, u.server.version), try k.clean(ctx, installed) }) }
+        .{ .name = "server", .status = .warning, .detail = try std.fmt.allocPrint(a, "runs {s}; {s} once it stops — 'artoo rex restart {s}'", .{ try k.clean(ctx, u.server.version), try k.clean(ctx, installed), try k.clean(ctx, v.name) }) }
     else
         .{ .name = "server", .status = .ok, .detail = try std.fmt.allocPrint(a, "{s}, {f}", .{ try k.clean(ctx, if (u.server.version.len > 0) u.server.version else installed), ui.values.count(@max(u.server.sessions, 0), "session") }) });
 

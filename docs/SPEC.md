@@ -115,7 +115,7 @@ artoo vm show VM | config VM          pending values marked (§9.13)
 artoo vm urls VM                      service URLs and public hosts that reach the VM
 artoo vm start|shutdown|reboot VM
 artoo vm reboot --pending [--force-agents [--confirm every-guest]]
-                                      reboot the guests that want it after updates, one by one (§9.12, §18.8)
+                                      reboot the guests that want it after updates, one by one (§9.12, §18.9)
 artoo vm stop VM                      forced stop (destructive confirmation)
 artoo vm set VM KEY=VALUE… [--reboot] allowlisted config keys, digest-guarded (§9.13); name= only on foreign VMs
 artoo vm rename OLD NEW               rename an artoo guest everywhere its name lives (§9.18; typed confirmation)
@@ -167,7 +167,8 @@ artoo watch setup [--snapshot] | status | enroll VM…|--all | secret grafana|ph
                                       the watchdog VM `scarif` (§9.9)
 artoo rex setup VM… [--force-profile] Rex, its agent skill, the agent profile and permissions on guests (§18.3)
 artoo rex status [VM…]                Rex and the agents on guests tagged rex (§18.7)
-artoo rex hosts sync                  the workstation's Rex hosts for guests tagged rex (§18.9)
+artoo rex restart [VM…]               move guests' Rex servers to the installed version (§18.8)
+artoo rex hosts sync                  the workstation's Rex hosts for guests tagged rex (§18.10)
 ```
 
 ### 3.4 Confirmation
@@ -856,7 +857,7 @@ rm`, `rex hosts sync`).
 | delete Keychain password | the stored `guest/<name>` |
 | forget SSH host key | its entry in `~/.artoo/known_hosts` |
 | remove from ssh config | its block in `~/.artoo/ssh_config` |
-| remove Rex host | its Rex host on the workstation, when `~/.artoo/rex-hosts.json` records it (§18.9); skipped with a note without a running Rex; a host saved in Rex for Mac is noted, to be removed there too (§18.9) |
+| remove Rex host | its Rex host on the workstation, when `~/.artoo/rex-hosts.json` records it (§18.10); skipped with a note without a running Rex; a host saved in Rex for Mac is noted, to be removed there too (§18.10) |
 | forget in watch | its metrics on a running watchdog, so alerts about it resolve (§9.9) |
 | remove from the tailnet | its device, when it is a lab device (§17) |
 
@@ -1888,7 +1889,7 @@ ordinary guest with `--all`.
   local changes (`--force-confdef --force-confold`); never a reboot.
   Notes: the lists' age, the deferred and kept-back counts, pinned
   packages (Alloy, the watchdog's stack, §9.9) staying at their pins,
-  and the agents at work on a guest tagged `rex` (§18.8).
+  and the agents at work on a guest tagged `rex` (§18.9).
   Recovery: the rollback to the `--snapshot` (§9.16) taken first, else
   none (apt has no undo). The fingerprint is the planned set and the
   lists' stamp.
@@ -1928,7 +1929,9 @@ ordinary guest with `--all`.
 - **Verify:** a fresh simulation shows no unfinished dpkg package and no
   planned package still pending at its planned version (a version the
   lists offer anew does not count). The result names a pending reboot
-  with its packages (`/run/reboot-required`, §9.4) and `vm reboot VM`.
+  with its packages (`/run/reboot-required`, §9.4) and `vm reboot VM`,
+  and, when the upgrade included `rex` on a guest tagged `rex`, that its
+  server keeps the old version until `rex restart VM` (§18.8).
 
 **`vm upgrade --all`:** the same upgrade for every running artoo guest,
 one plan, one confirmation.
@@ -1959,6 +1962,8 @@ one plan, one confirmation.
   package or a planned package still pending fails that guest's step.
   The result names the guests that want a reboot; a reboot check that
   does not answer says "reboot state unknown", never "no reboot needed".
+  It names the guests tagged `rex` whose upgrade included `rex`, with
+  `rex restart` (§18.8).
   Steps changed while verifying show in the ledger printed after the
   live progress. Any unknown step → exit 7; else any failed step → exit
   8, naming how many guests were not upgraded.
@@ -1974,7 +1979,7 @@ whose `/run/reboot-required` exists (the check `vm verify` reads, §9.4).
   and `role-watch` guests that want it, with their packages, left to `vm
   reboot VM` as for `vm upgrade --all`; the guest artoo runs on (its host
   name is the VM name). Nobody to reboot is a no-op (exit 5) naming all
-  of these. Guests tagged `rex` have their agents read first (§18.8).
+  of these. Guests tagged `rex` have their agents read first (§18.9).
 - **Plan:** one change row per guest, `running → rebooted (packages)`.
   Impact: one guest after another; each must be running again, its agent
   answering and its request gone before the next starts; the first that
@@ -2253,7 +2258,7 @@ export --guest-passwords` gives every machine the same ones (§6.1).
 A guest's name is carried by its hostname, UniFi client record, DNS
 record, pinned host key and `ssh_config`, the stored `guest/<name>`
 password, service upstreams, fence exceptions, tailnet name, the
-watchdog's series and the workstation's Rex host (§18.9). Changing Proxmox's `name` alone leaves it half
+watchdog's series and the workstation's Rex host (§18.10). Changing Proxmox's `name` alone leaves it half
 renamed, so `vm set name=` refuses on artoo guests (tag `artoo`) and
 points to `vm rename`; foreign VMs keep it. `vm rename` is for guests
 whose disk holds state; cheap ones may be rebuilt (`vm rm`, `vm new`).
@@ -2296,7 +2301,7 @@ under either name, so a stopped run continues.
   | Services | each `svc` with upstream OLD moved to `NEW:PORT` as `svc set` does, fence steps included (§9.6, §9.11) |
   | SSH | the pinned key's `HostKeyAlias`, then `~/.artoo/ssh_config`: NEW's block written as `vm ssh-config` writes it (static address, else the agent's IPv4), then OLD's removed — never OLD's alone (§9.10) |
   | Secret store | `guest/NEW` written and read back, then `guest/OLD` removed |
-  | Rex host | when `~/.artoo/rex-hosts.json` records OLD: `rex hosts edit OLD --label NEW --endpoint ssh://USER@NEWFQDN`, then the record (§18.9); skipped with a note without a running Rex; a host saved in Rex for Mac is noted, to be renamed there too (§18.9); its failure fails only this step (exit 8, `rex hosts sync` repairs it) |
+  | Rex host | when `~/.artoo/rex-hosts.json` records OLD: `rex hosts edit OLD --label NEW --endpoint ssh://USER@NEWFQDN`, then the record (§18.10); skipped with a note without a running Rex; a host saved in Rex for Mac is noted, to be renamed there too (§18.10); its failure fails only this step (exit 8, `rex hosts sync` repairs it) |
   | Fence | entries naming OLD rewritten in `guests.fence_allow_out` (`~/.artoo/config.json`); the fences of the guest and of fenced guests whose exceptions name it re-derived, those that differ re-applied. The plan shows each one's rule diff as the renamed lab derives it, and the step applies only those rules (a fresh derivation that differs fails the step). Runs only alongside another step |
   | Tailnet | tag `tailnet` or `role-router`: `tailscale set --hostname=NEW` through the agent, read back from `tailscale status --json`; with a Tailscale credential, the device (by the node ID the guest reports) read every 2 s for up to about 30 s until the control plane shows NEW, renamed through the API only if it keeps the old hand-set name. Another device already named NEW refuses at read time (§17) |
   | Watchdog | below (§9.9) |
@@ -3293,7 +3298,7 @@ packages, files and CLI: [API.md](API.md) §5.
   a template, and not the edge, the router or the watchdog (roles
   `edge`, `router`, `watch`, §9.7–§9.9). A guest with Rex carries the
   Proxmox tag `rex`; `rex status` without a VM, `rex hosts sync` and
-  the reboot guard (§18.8) find guests by it.
+  the reboot guard (§18.9) find guests by it.
 - **Access.** Rex for Mac reaches a guest at `ssh://<guests.user>@<fqdn>`
   through the SSH config of `vm ssh-config` (§9.10). The guest runs no
   Rex listener: sshd authenticates, Rex has no authentication of its own.
@@ -3309,7 +3314,8 @@ packages, files and CLI: [API.md](API.md) §5.
   sessions, after an upgrade and runs the new version once it stops
   (`rex status` says when the two differ). `vm upgrade` never restarts
   it: needrestart's default configuration leaves `user@N.service` alone
-  on the baseline's Ubuntu 26.04. A reboot ends every session.
+  on the baseline's Ubuntu 26.04. `rex restart` stops it (§18.8). A
+  reboot ends every session.
 
 ### 18.2 Configuration
 
@@ -3507,7 +3513,7 @@ fields below leave the guest.
 | apt source | the file `rex setup` writes (step 2) for the suite the guest follows: its tag `rex-<channel>`, else `rex.channel` (`suite snapshot (tag rex-snapshot)`) | another suite, the right suite in another file, no source file, or `rex-` tags that name two channels or a word that is not a channel | — |
 | apt pin | Rex 1001, others −1 | Ubuntu's `rex` not at −1, Rex's origin not at 1001 or unknown to apt, the pin file missing or not upstream's | — |
 | linger | on | off (sessions end at logout) | — |
-| server | running version, sessions | installed ≠ running ("runs X; Y once it stops"), not running | — |
+| server | running version, sessions | installed ≠ running ("runs X; Y once it stops — 'artoo rex restart VM'"), not running | — |
 | terminfo | `Ready` | not ready (`artoo rex setup VM`) | — |
 | skill A | current (a `foreign` or `unreadable` item named, left alone) | an item outdated or missing, session naming off | — |
 | agy bridge | current | missing or changed | — |
@@ -3532,7 +3538,44 @@ a summary line. `-o json`: the envelope (§4.2) with `collected_at`,
 checks: [{check, status, detail}], agents: [{session, block, app, state,
 title, updated_at}]}`. Any failure → exit 8.
 
-### 18.8 Agents and the lab's own operations
+### 18.8 `rex restart [VM…]`
+
+Moves the guest user's server to the version the package installed.
+Without a VM: every guest tagged `rex`; a named VM not tagged `rex` is
+refused (exit 5, naming `rex setup`). One plan, one y/N confirmation.
+
+- **Read** (the probe of §18.7, per guest): a guest is restarted when
+  its server runs a version other than the installed one (`rex version`
+  of the package against the server's `rex_version`). Named and left
+  alone: up to date; not running ("the next connection starts Y");
+  stopped, agent silent, Rex not installed, or the server unreadable
+  or its socket not answering (skipped, with the reason).
+- **Agents:** a guest with an agent `working` or `blocked`, or whose
+  agents cannot be read, is skipped ("…; run again once it is idle"):
+  the old server keeps working, so there is no `--force-agents`. The
+  agents are read again just before each stop, and a guest busy by
+  then is skipped. Nothing to restart is a no-op (exit 5) naming every
+  guest; when every guest was busy by its turn, exit 5 says so.
+- **Plan:** per guest `runs X, N sessions → stopped; Y at the next
+  connection`, the agents there (none busy). Impact: every program in
+  those sessions ends; the sessions, windows and panes come back, each
+  with a new shell; Claude Code comes back in the same conversation
+  (Rex's resume hook, [API.md](API.md) §5); a connected Rex client
+  reconnects and starts the new version, otherwise the next connection
+  does. The fingerprint is each guest's running and installed version
+  and session count.
+- **Send:** one step per guest (`restart NAME`), one after another:
+  `rex server stop` as the guest user (`REX_AUTOSTART=0`, never a login
+  shell). artoo never starts a Rex server (as in §18.3). A failed stop
+  fails that guest; a lost answer is unknown ("the stop may have been
+  sent"); neither stops the next guest. Never a retry.
+- **Verify,** per guest, the server read again: not running, or running
+  the installed version (a client reconnected), is done; still the old
+  version fails; a socket that does not answer is read again up to five
+  times, 2 s apart, then unknown. Any unknown → exit 7, else any failed
+  → exit 8.
+
+### 18.9 Agents and the lab's own operations
 
 - **`vm reboot --pending`** reads each `rex` guest's agents first and
   skips a guest where one is `working` or `blocked` ("naboo (claude-code
@@ -3555,9 +3598,9 @@ title, updated_at}]}`. Any failure → exit 8.
   guest (or that they could not be read), and goes ahead: it reboots nothing and restarts no user
   session (§18.1).
 - **`vm rm`** and **`vm rename`** remove or rename the guest's Rex host
-  on the workstation when artoo recorded it (§18.9, §9.3, §9.18).
+  on the workstation when artoo recorded it (§18.10, §9.3, §9.18).
 
-### 18.9 `rex hosts sync`
+### 18.10 `rex hosts sync`
 
 The workstation's Rex hosts (`rex hosts`, on its home server): one host
 per guest tagged `rex`, labelled with the guest's name, endpoint
@@ -3603,16 +3646,19 @@ it again continues.
 - Nothing to change (foreign hosts aside, which it names) is a no-op
   (exit 5).
 
-### 18.10 Testing
+### 18.11 Testing
 
 Offline: the probe script's JSON for every state (a fresh guest, Rex
 from another origin, a suite against the guest's channel tag, wrong pins, linger off, a stale server, an
 outdated skill, profile drift, each permission kind); the profile's
 refusals; the JSON merges; the bridge's hook output for each event; the
 hosts plan from a fake `rex` runner (Perl's `rex` never run, a CLI
-that is not Rex, one that hangs); the reboot guard. Live runs, each
+that is not Rex, one that hangs); the reboot guard; `rex restart`'s
+choice of guests, its agent guard before the plan and before each stop,
+and each outcome of the stop. Live runs, each
 under an approved plan (§13): a disposable guest with `vm new --rex`, a
 Rex session over SSH from the workstation, `rex status` with an agent
-working, `rex hosts sync`, the reboot guard, and `vm rm`; the bridge's
+working, `rex hosts sync`, the reboot guard, `rex restart` after a Rex
+upgrade, and `vm rm`; the bridge's
 OSC from a hook process (`/dev/tty`) and Rex's session-start text for
 `agy` are checked there.

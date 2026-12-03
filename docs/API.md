@@ -387,7 +387,18 @@ from Superlogical's documentation and the packages themselves (SPEC §18).
   `rex` command starts a missing one unless `REX_AUTOSTART=0` (or
   `--autostart=false`); an autostarted server stops about 10 s after its
   last session and client go. Without linger, logging out ends it. `rex
-  server status --json` names the running `rex_version`.
+  server status --json` names the running `rex_version`. A package
+  upgrade leaves a running personal server on its version until it
+  stops (Rex docs, Upgrading → What Restarts). `rex server stop` ends
+  every program in its sessions and works with a server of any version
+  (`--if-idle`, which stops only a server without sessions or other
+  clients, needs a recent one). The server saves its sessions under
+  `~/.local/state/rex/servers/<id>/snapshot` and restores them at its
+  next start: sessions, windows and panes with their labels, each pane
+  with a new shell in its last directory; Claude Code, with `rex skill
+  setup`'s hook and Rex's built-in trust rule, resumes in the same
+  conversation; a program is never resumed twice (Rex docs, Session
+  Restore, read 2026-12-03).
 - **Program status:** programs report it with OSC 7501 (`ESC ] 7501 ;
   state=working:app=NAME:msg=BASE64 ESC \`). `rex block call -b BLOCK
   program_status` answers `{records: [{state
