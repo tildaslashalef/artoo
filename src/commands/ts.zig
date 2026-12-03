@@ -1072,6 +1072,31 @@ const join_script =
 
 const join_timeout_ms = 2 * 60 * 1000;
 
+/// Whether `ts join` takes guest `v` by what Proxmox says of it: an
+/// artoo guest tagged `tailnet`, not a template, not the edge, watchdog
+/// or router. `JoinOp.read` refuses each other case with its reason;
+/// `doctor` counts these guests to know whether guest tags are needed.
+pub fn joinable(v: vms.Vm) bool {
+    if (v.template or !template.taggedWith(v.tags, "artoo") or !template.taggedWith(v.tags, "tailnet")) return false;
+    const r = vm_cmd.roleOf(v.tags) orelse return true;
+    return !(std.mem.eql(u8, r, "edge") or std.mem.eql(u8, r, "watch") or std.mem.eql(u8, r, "router"));
+}
+
+test "joinable: the guests ts join takes" {
+    const base: vms.Vm = .{ .vmid = 205, .name = "naboo", .status = "running", .template = false, .cpus = null, .cpu = null, .mem = null, .maxmem = null, .maxdisk = null, .uptime = null, .tags = "artoo;tailnet", .lock = null };
+    try std.testing.expect(joinable(base));
+    var v = base;
+    v.tags = "artoo;role-app;tailnet";
+    try std.testing.expect(joinable(v));
+    for ([_][]const u8{ "tailnet", "artoo", "artoo;role-edge;tailnet", "artoo;role-watch;tailnet", "artoo;role-router;tailnet" }) |t| {
+        v.tags = t;
+        try std.testing.expect(!joinable(v));
+    }
+    v = base;
+    v.template = true;
+    try std.testing.expect(!joinable(v));
+}
+
 const JoinOp = struct {
     c: *pve.Client,
     tsc: *ts.Client,
