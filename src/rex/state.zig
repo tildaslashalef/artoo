@@ -270,15 +270,21 @@ pub fn server(ctx: *Context, c: *pve.Client, vmid: u32, user: []const u8) !Serve
 /// terminal. A server that is not running has none; a status that cannot
 /// be read is an error (the caller skips the guest).
 pub fn agents(ctx: *Context, c: *pve.Client, vmid: u32, user: []const u8) ![]const Agent {
+    const u = try serverAndAgents(ctx, c, vmid, user);
+    if (u.errors.len > 0) return ctx.fail(error.TaskFailed, "{s} failed", .{try k.clean(ctx, try std.mem.join(ctx.arena, ", ", u.errors))});
+    return perTerminal(ctx.arena, u.agents);
+}
+
+/// The server and the agents' records in one read (`errors` names the
+/// reads that failed; the caller judges them).
+pub fn serverAndAgents(ctx: *Context, c: *pve.Client, vmid: u32, user: []const u8) !User {
     const r = try agent.sh(c, vmid, try guest.asUser(ctx.arena, user, user_light), 60_000);
     if (!r.ok()) {
         const why = try k.clean(ctx, firstLine(r.err));
         return ctx.fail(error.TaskFailed, "the read exited {?d}{s}{s}", .{ r.code, if (why.len > 0) ": " else "", why });
     }
-    const u = std.json.parseFromSliceLeaky(User, ctx.arena, std.mem.trim(u8, r.out, " \t\r\n"), .{ .ignore_unknown_fields = true }) catch
-        return ctx.fail(error.Protocol, "the read printed no status: {s}", .{try k.clean(ctx, firstLine(if (r.out.len > 0) r.out else r.err))});
-    if (u.errors.len > 0) return ctx.fail(error.TaskFailed, "{s} failed", .{try k.clean(ctx, try std.mem.join(ctx.arena, ", ", u.errors))});
-    return perTerminal(ctx.arena, u.agents);
+    return std.json.parseFromSliceLeaky(User, ctx.arena, std.mem.trim(u8, r.out, " \t\r\n"), .{ .ignore_unknown_fields = true }) catch
+        ctx.fail(error.Protocol, "the read printed no status: {s}", .{try k.clean(ctx, firstLine(if (r.out.len > 0) r.out else r.err))});
 }
 
 fn rank(state: []const u8) u8 {

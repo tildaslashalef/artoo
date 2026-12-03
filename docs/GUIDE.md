@@ -322,7 +322,8 @@ artoo config set agents.profile ~/dotfiles   # optional: rules, skills and setti
 artoo rex setup naboo -n                     # the plan: package, pins, linger, skill, profile, permissions
 artoo rex setup naboo                        # a live change: an approved plan first
 artoo rex status                             # every guest tagged rex, with the agents working there
-artoo rex restart -n                         # after a Rex upgrade: stop the old servers (a live change)
+artoo rex restart -n                         # after a Rex upgrade: the plan, which old servers would stop
+artoo rex restart                            # a live change: an approved plan first
 artoo rex hosts sync -n                      # the workstation's Rex hosts for those guests
 artoo vm new hoth --rex                      # a new guest with Rex (or rex.default true)
 ```

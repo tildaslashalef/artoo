@@ -116,9 +116,9 @@ artoo rex status hoth         # package, apt source, server, skills, profile, pe
 - **Permissions follow reach**: a fenced guest with no SSH keys lets the
   agents run without asking; every other guest keeps them asking.
 - **The lab knows an agent is working**: `vm reboot --pending` and `rex
-  restart` skip a guest whose agent is busy, `vm upgrade` names them, `vm verify` shows
-  the same rows as `rex status`, and `vm rm` and `vm rename` remove or
-  rename its Rex host.
+  restart` skip a guest whose agent is busy, `vm upgrade` names them,
+  `vm verify` shows the same rows as `rex status`, and `vm rm` and `vm
+  rename` remove or rename its Rex host.
 - **Reached over SSH** (`ssh://user@guest`) through the config of
   `vm ssh-config`: no listener on the guest, no tailnet node per guest.
   Rex for Mac lists only hosts saved in the app, so add a guest there,
