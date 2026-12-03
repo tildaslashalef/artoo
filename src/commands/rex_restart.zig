@@ -204,22 +204,38 @@ pub const RestartOp = struct {
     }
 };
 
-/// One guest: the agents read again, the stop as the guest user, then the
-/// server read until it settles. Sets the guest's step to its final state;
-/// a failure here never stops the next guest.
+/// One guest: the server and agents read again, the stop as the guest
+/// user, then the server read until it settles. Sets the guest's step to
+/// its final state on every return; a failure here never stops the next
+/// guest.
 fn restartOne(ctx: *Context, op: *RestartOp, g: Guest) !void {
     const a = ctx.arena;
     const l = &op.ledger;
-    const busy = blk: {
-        const now = state.agents(ctx, op.c, g.vm.vmid, op.user) catch |err| switch (err) {
-            error.OutOfMemory, error.Canceled => |e| return e,
-            else => break :blk try std.fmt.allocPrint(a, "agents unreadable: {s}", .{try reason(ctx, err)}),
-        };
-        break :blk try state.busyText(ctx, now);
+    const now = state.serverAndAgents(ctx, op.c, g.vm.vmid, op.user) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        else => {
+            l.set(g.step, .skipped, try std.fmt.allocPrint(a, "agents unreadable since the plan ({s}); run again", .{try reason(ctx, err)}));
+            op.agent_skips += 1;
+            return;
+        },
     };
-    if (busy) |b| {
+    if (now.errors.len > 0) {
+        l.set(g.step, .skipped, try std.fmt.allocPrint(a, "agents unreadable since the plan ({s} failed); run again", .{try k.clean(ctx, try std.mem.join(a, ", ", now.errors))}));
+        op.agent_skips += 1;
+        return;
+    }
+    if (try state.busyText(ctx, try state.perTerminal(a, now.agents))) |b| {
         l.set(g.step, .skipped, try std.fmt.allocPrint(a, "{s} since the plan; run again once it is idle", .{b}));
         op.agent_skips += 1;
+        return;
+    }
+    // Gone or current since the plan: nothing to stop.
+    if (!now.server.running) {
+        l.set(g.step, .done, try std.fmt.allocPrint(a, "stopped since the plan; {s} at the next connection", .{g.installed}));
+        return;
+    }
+    if (now.server.version.len > 0 and try state.sameVersion(a, now.server.version, g.installed)) {
+        l.set(g.step, .done, try std.fmt.allocPrint(a, "runs {s} since the plan; not stopped", .{g.installed}));
         return;
     }
     const r = agent.sh(op.c, g.vm.vmid, try guest.asUser(a, op.user, "rex server stop"), 60_000) catch |err| switch (err) {
@@ -232,19 +248,31 @@ fn restartOne(ctx: *Context, op: *RestartOp, g: Guest) !void {
             return;
         },
     };
-    if (!r.ok()) {
+    const stop_failed: ?[]const u8 = if (r.ok()) null else blk: {
         const why = try k.clean(ctx, lastLine(r.err));
-        l.set(g.step, .failed, try std.fmt.allocPrint(a, "rex server stop exited {?d}{s}{s}", .{ r.code, if (why.len > 0) ": " else "", why }));
-        return;
-    }
-    // A connected client may start the new version at once; a socket that
-    // does not answer may be a server still starting, so it is read again.
+        break :blk try std.fmt.allocPrint(a, "rex server stop exited {?d}{s}{s}", .{ r.code, if (why.len > 0) ": " else "", why });
+    };
+    settle(ctx, op, g, stop_failed) catch |err| {
+        // Interrupted after the stop was sent: its outcome is not known.
+        if (l.steps.items[g.step].state == .not_run) l.set(g.step, .unknown, "stopped; not verified (interrupted)");
+        return err;
+    };
+}
+
+/// After the stop: the server read until it settles. A client may start
+/// the new version at once; a socket that does not answer, or the old
+/// version still answering, may be a server still starting or exiting,
+/// so either is read again. `stop_failed` names a stop that exited
+/// non-zero: a server gone anyway is done all the same.
+fn settle(ctx: *Context, op: *RestartOp, g: Guest, stop_failed: ?[]const u8) !void {
+    const a = ctx.arena;
+    const l = &op.ledger;
     var polls: usize = 0;
     while (true) : (polls += 1) {
         const s = state.server(ctx, op.c, g.vm.vmid, op.user) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => |e| return e,
             else => {
-                l.set(g.step, .unknown, try std.fmt.allocPrint(a, "stopped; the server could not be read again ({s})", .{try reason(ctx, err)}));
+                l.set(g.step, .unknown, try std.fmt.allocPrint(a, "{s}; the server could not be read again ({s})", .{ stop_failed orelse "stopped", try reason(ctx, err) }));
                 return;
             },
         };
@@ -252,16 +280,16 @@ fn restartOne(ctx: *Context, op: *RestartOp, g: Guest) !void {
             l.set(g.step, .done, try std.fmt.allocPrint(a, "stopped; {s} at the next connection", .{g.installed}));
             return;
         }
-        if (s.version.len > 0) {
-            if (try state.sameVersion(a, s.version, g.installed)) {
-                l.set(g.step, .done, try std.fmt.allocPrint(a, "runs {s} (a client reconnected), {f}", .{ g.installed, ui.values.count(@max(s.sessions, 0), "session") }));
-            } else {
-                l.set(g.step, .failed, try std.fmt.allocPrint(a, "still runs {s} after the stop", .{try k.clean(ctx, s.version)}));
-            }
+        if (s.version.len > 0 and try state.sameVersion(a, s.version, g.installed)) {
+            l.set(g.step, .done, try std.fmt.allocPrint(a, "runs {s} (a client reconnected), {f}", .{ g.installed, ui.values.count(@max(s.sessions, 0), "session") }));
             return;
         }
         if (polls + 1 >= settle_polls) {
-            l.set(g.step, .unknown, "stopped; its server socket does not answer since");
+            if (stop_failed) |why| {
+                l.set(g.step, .failed, why);
+            } else if (s.version.len > 0) {
+                l.set(g.step, .failed, try std.fmt.allocPrint(a, "still runs {s} after the stop", .{try k.clean(ctx, s.version)}));
+            } else l.set(g.step, .unknown, "stopped; its server socket does not answer since");
             return;
         }
         try ctx.io.sleep(.fromMilliseconds(@intCast(ctx.test_hooks.poll_ms orelse 2000)), .awake);
@@ -307,6 +335,8 @@ pub const restart = struct {
 
     pub fn run(ctx: *Context, args: cli.Args(@This())) !void {
         const a = ctx.arena;
+        // Every outcome is judged after the stop: not waiting would hide a failed one.
+        if (ctx.globals.no_wait) return ctx.fail(error.Usage, "--no-wait does not go with rex restart: each stop is checked before the next guest", .{});
         var c = try pve.Client.open(ctx);
         defer c.deinit();
         const all = try vms.list(&c);
@@ -445,27 +475,63 @@ test "rex restart: a client reconnecting shows the new version; an agent busy by
     try testing.expectEqual(@as(usize, 0), g.srv.unused());
 }
 
-test "rex restart: a failed stop fails the guest (exit 8); a lost answer is unknown (exit 7); a guest not tagged rex is refused" {
+test "rex restart: a failed stop with the old server still there fails (exit 8); a lost answer is unknown (exit 7); refusals" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const one = "{\"data\":[{\"vmid\":205,\"name\":\"naboo\",\"status\":\"running\",\"tags\":\"artoo;rex\"},{\"vmid\":209,\"name\":\"other\",\"status\":\"running\",\"tags\":\"artoo\"}]}";
     const gone: B = .{ .respond = .{ .status = 500, .body = "{\"message\":\"Agent error: PID 42 does not exist\\n\"}" } };
+    const old = try execStatus(a, 0, "{\"running\":true,\"version\":\"0.1.0-snapshot.23\",\"sessions\":3}", "");
     var g: testkit.Gateway = undefined;
     try g.init(&.{
         ans(one), ans(ping),                    ans(pid), ans(try probe(a, "0.1.0-snapshot.23", "[]")),
-        ans(pid), ans(try agentsRead(a, "[]")), ans(pid), ans(try execStatus(a, 1, "", "rex: no server is running\n")),
-        ans(one), ans(ping),                    ans(pid), ans(try probe(a, "0.1.0-snapshot.23", "[]")),
-        ans(pid), ans(try agentsRead(a, "[]")), ans(pid), gone,
-        ans(one),
+        ans(pid), ans(try agentsRead(a, "[]")), ans(pid), ans(try execStatus(a, 1, "", "rex: permission denied\n")),
+        ans(pid), ans(old),  ans(pid), ans(old),                                     ans(pid), ans(old),                     ans(pid), ans(old), ans(pid), ans(old), // still the old one
+        ans(one), ans(ping), ans(pid), ans(try probe(a, "0.1.0-snapshot.23", "[]")), ans(pid), ans(try agentsRead(a, "[]")), ans(pid), gone,     ans(one),
     });
     defer g.deinit();
+    g.h.hooks.poll_ms = 1;
     const r = root();
     try testing.expectEqual(Exit.partial, g.h.run(&r, "rex restart naboo -y"));
-    try expectAll(g.h.stdout(), &.{"✗ restart naboo  failed  rex server stop exited 1: rex: no server is running"});
+    try expectAll(g.h.stdout(), &.{"✗ restart naboo  failed  rex server stop exited 1: rex: permission denied"});
     try testing.expectEqual(Exit.unknown, g.h.run(&r, "rex restart naboo -y"));
     try expectAll(g.h.stdout(), &.{"? restart naboo  unknown  the stop may have been sent"});
     try testing.expectEqual(Exit.refused, g.h.run(&r, "rex restart other -y"));
     try expectAll(g.h.stderr(), &.{"other is not tagged rex: Rex is not set up there ('artoo rex setup other')"});
+    // Not waiting would hide a failed stop.
+    try testing.expectEqual(Exit.usage, g.h.run(&r, "rex restart -y --no-wait"));
+    try testing.expectEqual(@as(usize, 0), g.srv.unused());
+}
+
+test "rex restart: a server gone since the plan is not stopped; a failed stop whose server is gone anyway, and the old version answering briefly, are done" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const one = "{\"data\":[{\"vmid\":205,\"name\":\"naboo\",\"status\":\"running\",\"tags\":\"artoo;rex\"}]}";
+    const off = try execStatus(a, 0, "{\"running\":false}", "");
+    var g: testkit.Gateway = undefined;
+    try g.init(&.{
+        // Gone by its turn: no stop sent.
+        ans(one), ans(ping),                                                                                            ans(pid), ans(try probe(a, "0.1.0-snapshot.23", "[]")),
+        ans(pid), ans(try execStatus(a, 0, "{\"server\":{\"running\":false},\"agents\":[],\"errors\":[]}", "")),
+        // The stop fails as the server exits on its own: done.
+               ans(one), ans(ping),
+        ans(pid), ans(try probe(a, "0.1.0-snapshot.23", "[]")),                                                         ans(pid), ans(try agentsRead(a, "[]")),
+        ans(pid), ans(try execStatus(a, 1, "", "rex: no server is running\n")),                                         ans(pid), ans(off),
+        // The old version answers once more, then is gone: done.
+        ans(one), ans(ping),                                                                                            ans(pid), ans(try probe(a, "0.1.0-snapshot.23", "[]")),
+        ans(pid), ans(try agentsRead(a, "[]")),                                                                         ans(pid), ans(try execStatus(a, 0, "", "")),
+        ans(pid), ans(try execStatus(a, 0, "{\"running\":true,\"version\":\"0.1.0-snapshot.23\",\"sessions\":3}", "")), ans(pid), ans(off),
+    });
+    defer g.deinit();
+    g.h.hooks.poll_ms = 1;
+    const r = root();
+    try testing.expectEqual(Exit.ok, g.h.run(&r, "rex restart naboo -y"));
+    try expectAll(g.h.stdout(), &.{"✓ restart naboo  done  stopped since the plan; 0.1.0-snapshot.24 at the next connection"});
+    for (g.srv.received) |req| if (req) |q| try testing.expect(std.mem.find(u8, q, "rex%20server%20stop") == null);
+    try testing.expectEqual(Exit.ok, g.h.run(&r, "rex restart naboo -y"));
+    try expectAll(g.h.stdout(), &.{"✓ restart naboo  done  stopped; 0.1.0-snapshot.24 at the next connection"});
+    try testing.expectEqual(Exit.ok, g.h.run(&r, "rex restart naboo -y"));
+    try expectAll(g.h.stdout(), &.{"✓ restart naboo  done  stopped; 0.1.0-snapshot.24 at the next connection"});
     try testing.expectEqual(@as(usize, 0), g.srv.unused());
 }

@@ -1931,7 +1931,8 @@ ordinary guest with `--all`.
   lists offer anew does not count). The result names a pending reboot
   with its packages (`/run/reboot-required`, §9.4) and `vm reboot VM`,
   and, when the upgrade included `rex` on a guest tagged `rex`, that its
-  server keeps the old version until `rex restart VM` (§18.8).
+  server, if it runs, keeps the old version until `rex restart VM`
+  (§18.8).
 
 **`vm upgrade --all`:** the same upgrade for every running artoo guest,
 one plan, one confirmation.
@@ -3542,7 +3543,8 @@ title, updated_at}]}`. Any failure → exit 8.
 
 Moves the guest user's server to the version the package installed.
 Without a VM: every guest tagged `rex`; a named VM not tagged `rex` is
-refused (exit 5, naming `rex setup`). One plan, one y/N confirmation.
+refused (exit 5, naming `rex setup`), and so is a template. One plan,
+one y/N confirmation.
 
 - **Read** (the probe of §18.7, per guest): a guest is restarted when
   its server runs a version other than the installed one (`rex version`
@@ -3564,16 +3566,23 @@ refused (exit 5, naming `rex setup`). One plan, one y/N confirmation.
   reconnects and starts the new version, otherwise the next connection
   does. The fingerprint is each guest's running and installed version
   and session count.
-- **Send:** one step per guest (`restart NAME`), one after another:
-  `rex server stop` as the guest user (`REX_AUTOSTART=0`, never a login
-  shell). artoo never starts a Rex server (as in §18.3). A failed stop
-  fails that guest; a lost answer is unknown ("the stop may have been
-  sent"); neither stops the next guest. Never a retry.
+- **Send:** one step per guest (`restart NAME`), one after another. The
+  server and agents are read again first: an agent busy or unreadable by
+  then skips the guest; a server gone since the plan, or already on the
+  installed version, is done without a stop. Then `rex server stop` as
+  the guest user (`REX_AUTOSTART=0`, never a login shell). artoo never
+  starts a Rex server (as in §18.3). A lost answer is unknown ("the stop
+  may have been sent"); a stop that exits non-zero is judged by the
+  read below. Neither stops the next guest. Never a retry. `--no-wait`
+  is refused (usage): every outcome is judged after the stop.
 - **Verify,** per guest, the server read again: not running, or running
-  the installed version (a client reconnected), is done; still the old
-  version fails; a socket that does not answer is read again up to five
-  times, 2 s apart, then unknown. Any unknown → exit 7, else any failed
-  → exit 8.
+  the installed version (a client reconnected), is done, even after a
+  stop that exited non-zero. The old version still answering, or a
+  socket that does not answer, is read up to five times in all, 2 s
+  apart: then the old version (or the failed stop) fails and a silent
+  socket is unknown; a read that fails is unknown at once, as is a run
+  interrupted after the stop. Any unknown → exit 7, else any failed →
+  exit 8.
 
 ### 18.9 Agents and the lab's own operations
 

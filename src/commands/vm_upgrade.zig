@@ -187,7 +187,7 @@ const UpgradeOp = struct {
         } else "; no reboot needed";
         const snap = if (op.guard) |*g| g.doneSuffix(a) else "";
         const rex = if (op.vm) |v| (if (rexUpgraded(v, op.pending))
-            std.fmt.allocPrint(a, "; Rex's server keeps its old version until 'artoo rex restart {s}'", .{op.target}) catch ""
+            std.fmt.allocPrint(a, "; Rex's server, if it runs, keeps its old version until 'artoo rex restart {s}'", .{op.target}) catch ""
         else
             "") else "";
         return std.fmt.allocPrint(a, "{f} upgraded on {s}{s}{s}{s}", .{ ui.values.count(n, "package"), op.target, rest, rex, snap }) catch "upgraded";
@@ -489,7 +489,7 @@ const UpgradeAllOp = struct {
         var rex: std.ArrayList([]const u8) = .empty;
         for (op.todo) |g| if (g.upgraded and rexUpgraded(g.vm, g.pending)) rex.append(a, g.name) catch {};
         const rex_note = if (rex.items.len > 0)
-            std.fmt.allocPrint(a, "; Rex upgraded on {s}: its server keeps the old version until 'artoo rex restart'", .{std.mem.join(a, ", ", rex.items) catch ""}) catch ""
+            std.fmt.allocPrint(a, "; Rex upgraded on {s}: a running server keeps the old version until 'artoo rex restart'", .{std.mem.join(a, ", ", rex.items) catch ""}) catch ""
         else
             "";
         return std.fmt.allocPrint(a, "{f} upgraded on {f}{s}{s}", .{ ui.values.count(op.packages(), "package"), ui.values.count(op.todo.len, "guest"), rest, rex_note }) catch "upgraded";
@@ -1143,7 +1143,7 @@ test "vm upgrade: an upgrade of Rex on a guest tagged rex names 'rex restart' in
     const root = cli.group("artoo", "t", &.{@import("vm.zig").group});
     try testing.expectEqual(Exit.ok, g.h.run(&root, "vm upgrade naboo -y"));
     try testing.expectEqual(@as(usize, 0), g.srv.unused());
-    try expectAll(g.h.stdout(), &.{"✓ 1 package upgraded on naboo; no reboot needed; Rex's server keeps its old version until 'artoo rex restart naboo'\n"});
+    try expectAll(g.h.stdout(), &.{"✓ 1 package upgraded on naboo; no reboot needed; Rex's server, if it runs, keeps its old version until 'artoo rex restart naboo'\n"});
 }
 
 test "vm upgrade: the plan names the agents at work on a guest tagged rex, and goes ahead" {
