@@ -14,6 +14,8 @@ const unifi = @import("../unifi/client.zig");
 const pve = @import("../pve/client.zig");
 const cf = @import("../cloudflare/client.zig");
 const ts = @import("../tailscale/client.zig");
+const vms = @import("../pve/vm.zig");
+const template = @import("template.zig");
 const version = @import("build_options").version;
 
 const Context = app.Context;
@@ -111,7 +113,7 @@ pub const doctor = struct {
             } else try r.add("cloudflare", .not_checked, "{s}", .{if (cfg_ok) "no Cloudflare token stored" else "config unusable"});
             if (cfg_ok and have_ts) {
                 ctx.busy("probing Tailscale", .{});
-                try probeTailscale(&r);
+                try probeTailscale(&r, if (have_pve) try tailnetGuests(ctx) else null);
             } else try r.add("tailscale", .not_checked, "{s}", .{if (cfg_ok) "no Tailscale OAuth client set up" else "config unusable"});
             if (cfg_ok and have_ts_policy) {
                 ctx.busy("probing the Tailscale policy client", .{});
@@ -275,9 +277,29 @@ const ts_scopes = [_]struct { []const u8, []const u8 }{
     .{ "policy_file:read", "policy" },
 };
 
+/// The guests `ts join` may enroll (tagged `tailnet`, not templates), or
+/// null when Proxmox cannot be read.
+fn tailnetGuests(ctx: *Context) !?[]const []const u8 {
+    var c = pve.Client.open(ctx) catch |err| return unread(ctx, err);
+    defer c.deinit();
+    const list = vms.list(&c) catch |err| return unread(ctx, err);
+    var out: std.ArrayList([]const u8) = .empty;
+    for (list) |v| if (!v.template and template.taggedWith(v.tags, "tailnet")) try out.append(ctx.arena, v.name);
+    return out.items;
+}
+
+fn unread(ctx: *Context, err: anyerror) !?[]const []const u8 {
+    if (err == error.OutOfMemory or err == error.Canceled) return err;
+    ctx.diag = null;
+    return null;
+}
+
 /// The token exchange, then the granted scopes against `ts_scopes`
-/// (the response's `scope`; its tags are not reported there).
-fn probeTailscale(r: *Report) !void {
+/// (the response's `scope`; its tags are not reported there). The
+/// router's tag is always needed; `tailscale.guest_tags` only when a
+/// guest is tagged `tailnet` (`guests`), or when that is not known
+/// (null: Proxmox unread).
+fn probeTailscale(r: *Report, guests: ?[]const []const u8) !void {
     const ctx = r.ctx;
     var c = ts.Client.open(ctx, .main) catch |err| return probeFailed(r, "tailscale", err);
     defer c.deinit();
@@ -290,26 +312,39 @@ fn probeTailscale(r: *Report) !void {
     for (have) |h| if (std.mem.eql(u8, h, "policy_file") or std.mem.eql(u8, h, "all"))
         return r.add("tailscale", .failed, "token granted: {s}; the main client may write the policy ({s}) — give it policy_file:read only and keep policy writes to the policy client", .{ granted, h });
     const cfg = try ctx.config();
-    // The router's tag and every guest tag `ts join` may use.
+    // The router's tag, and every guest tag `ts join` may use when a
+    // guest can join at all.
+    const router_tag = @import("../tailscale/tailnet.zig").router_tag;
+    const guest_tags = try config.tsTags(ctx.arena, cfg.tailscale.guest_tags);
+    const need_guest_tags = if (guests) |g| g.len > 0 else true;
     var want: std.ArrayList([]const u8) = .empty;
-    try want.append(ctx.arena, @import("../tailscale/tailnet.zig").router_tag);
-    try want.appendSlice(ctx.arena, try config.tsTags(ctx.arena, cfg.tailscale.guest_tags));
+    try want.append(ctx.arena, router_tag);
+    if (need_guest_tags) try want.appendSlice(ctx.arena, guest_tags);
     const want_text = try std.mem.join(ctx.arena, ", ", want.items);
+    const not_needed = if (need_guest_tags or guest_tags.len == 0) "" else "; guest tags not needed (no guest tagged tailnet)";
     // The documented token response names scopes, not tags: then the
     // client's tags are checked when a key is created (an unowned tag is
     // refused there, before anything reaches a guest).
     var tags_missing: std.ArrayList(u8) = .empty;
     const tags = if (c.tags) |owned| blk: {
+        var guest_tag_missing = false;
         for (want.items) |t| {
             var has = false;
             for (owned) |o| has = has or std.mem.eql(u8, o, t);
-            if (!has) try tags_missing.print(ctx.arena, "{s}{s}", .{ if (tags_missing.items.len > 0) ", " else "", t });
+            if (has) continue;
+            try tags_missing.print(ctx.arena, "{s}{s}", .{ if (tags_missing.items.len > 0) ", " else "", t });
+            guest_tag_missing = guest_tag_missing or !std.mem.eql(u8, t, router_tag);
         }
-        break :blk if (tags_missing.items.len > 0)
-            try std.fmt.allocPrint(ctx.arena, "tags missing: {s}", .{tags_missing.items})
+        // Who needs a missing guest tag, when that is known.
+        const who = if (guest_tag_missing and guests != null)
+            try std.fmt.allocPrint(ctx.arena, " (for the guests tagged tailnet: {s})", .{try std.mem.join(ctx.arena, ", ", guests.?)})
         else
-            try std.fmt.allocPrint(ctx.arena, "tags granted: {s}", .{want_text});
-    } else try std.fmt.allocPrint(ctx.arena, "tags not reported by Tailscale; the client needs {s}", .{want_text});
+            "";
+        break :blk if (tags_missing.items.len > 0)
+            try std.fmt.allocPrint(ctx.arena, "tags missing: {s}{s}{s}", .{ tags_missing.items, who, not_needed })
+        else
+            try std.fmt.allocPrint(ctx.arena, "tags granted: {s}{s}", .{ want_text, not_needed });
+    } else try std.fmt.allocPrint(ctx.arena, "tags not reported by Tailscale; the client needs {s}{s}", .{ want_text, not_needed });
     if (missing.items.len > 0 or tags_missing.items.len > 0) return r.add("tailscale", .warning, "token granted: {s}{s}{s}; {s}", .{ granted, if (missing.items.len > 0) "; missing: " else "", missing.items, tags });
     try r.add("tailscale", .ok, "token granted: {s}; tailnet {s}; {s}", .{ granted, c.shownName() orelse "name not known", tags });
 }
@@ -415,6 +450,7 @@ test "doctor --connect: the Tailscale token exchange reports granted and missing
     try f.initRoutes(&.{
         .{ .match = "/v1/info", .behavior = .{ .respond = .{ .body = "{\"applicationVersion\":\"10.6.106\"}" } } },
         .{ .match = "/version", .behavior = .{ .respond = .{ .body = "{\"data\":{\"version\":\"9.2.21\"}}" } } },
+        tailnet_guest,
         .{ .match = "/zones", .behavior = .{ .respond = .{ .body = "{\"success\":true,\"errors\":[],\"messages\":[],\"result\":[{\"id\":\"Z1\",\"name\":\"example.com\",\"account\":{\"id\":\"A1\"}}],\"result_info\":{\"page\":1,\"per_page\":100,\"count\":1,\"total_count\":1}}" } } },
         .{ .match = "/tokens/verify", .behavior = .{ .respond = .{ .body = "{\"success\":true,\"errors\":[],\"messages\":[],\"result\":{\"id\":\"T1\",\"status\":\"active\"}}" } } },
         .{ .match = "POST /oauth/token", .behavior = .{ .respond = .{ .body = "{\"access_token\":\"tskey-access-xyz\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"scope\":\"devices:core devices:routes auth_keys dns\"}" } } },
@@ -445,6 +481,7 @@ test "doctor --connect: tags the token response names are compared with tag:lab-
     try f.initRoutes(&.{
         .{ .match = "/v1/info", .behavior = .{ .respond = .{ .body = "{\"applicationVersion\":\"10.6.106\"}" } } },
         .{ .match = "/version", .behavior = .{ .respond = .{ .body = "{\"data\":{\"version\":\"9.2.21\"}}" } } },
+        tailnet_guest,
         .{ .match = "/zones", .behavior = .{ .respond = .{ .body = "{\"success\":true,\"errors\":[],\"messages\":[],\"result\":[{\"id\":\"Z1\",\"name\":\"example.com\",\"account\":{\"id\":\"A1\"}}],\"result_info\":{\"page\":1,\"per_page\":100,\"count\":1,\"total_count\":1}}" } } },
         .{ .match = "/tokens/verify", .behavior = .{ .respond = .{ .body = "{\"success\":true,\"errors\":[],\"messages\":[],\"result\":{\"id\":\"T1\",\"status\":\"active\"}}" } } },
         .{ .match = "POST /oauth/token", .behavior = .{ .respond = .{ .body = "{\"access_token\":\"a1\",\"scope\":\"devices:core devices:routes auth_keys dns policy_file:read\",\"tags\":\"tag:lab-router tag:lab-guest\"}" } } },
@@ -460,11 +497,70 @@ test "doctor --connect: tags the token response names are compared with tag:lab-
     }
 }
 
+/// Proxmox's VM list with one guest tagged tailnet: every guest tag is needed.
+const tailnet_guest: @import("../testkit.zig").Gateway.FakeServer.Route = .{ .match = "GET /api2/json/nodes/pve/qemu ", .behavior = .{ .respond = .{ .body = "{\"data\":[{\"vmid\":205,\"name\":\"naboo\",\"status\":\"running\",\"tags\":\"artoo;tailnet\"}]}" } } };
+
+/// The `tailscale` row of `-o json doctor --connect` against `routes`.
+fn tailscaleRow(f: *@import("../testkit.zig").Gateway) !struct { []const u8, []const u8 } {
+    _ = f.h.run(&root, "-o json doctor --connect");
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, f.h.arena.allocator(), f.h.stdout(), .{});
+    for (v.object.get("data").?.array.items) |c| if (std.mem.eql(u8, c.object.get("name").?.string, "tailscale"))
+        return .{ c.object.get("status").?.string, c.object.get("detail").?.string };
+    return error.TestUnexpectedResult;
+}
+
+test "doctor --connect: guest tags are needed only when a guest is tagged tailnet, and the warning names those guests" {
+    const base = [_]@import("../testkit.zig").Gateway.FakeServer.Route{
+        .{ .match = "/v1/info", .behavior = .{ .respond = .{ .body = "{\"applicationVersion\":\"10.6.106\"}" } } },
+        .{ .match = "/version", .behavior = .{ .respond = .{ .body = "{\"data\":{\"version\":\"9.2.21\"}}" } } },
+        .{ .match = "/zones", .behavior = .{ .respond = .{ .body = "{\"success\":true,\"errors\":[],\"messages\":[],\"result\":[{\"id\":\"Z1\",\"name\":\"example.com\",\"account\":{\"id\":\"A1\"}}],\"result_info\":{\"page\":1,\"per_page\":100,\"count\":1,\"total_count\":1}}" } } },
+        .{ .match = "/tokens/verify", .behavior = .{ .respond = .{ .body = "{\"success\":true,\"errors\":[],\"messages\":[],\"result\":{\"id\":\"T1\",\"status\":\"active\"}}" } } },
+        // The client owns the router's tag only.
+        .{ .match = "POST /oauth/token", .behavior = .{ .respond = .{ .body = "{\"access_token\":\"a1\",\"scope\":\"devices:core devices:routes auth_keys dns policy_file:read\",\"tags\":\"tag:lab-router\"}" } } },
+    };
+    {
+        var f: @import("../testkit.zig").Gateway = undefined;
+        try f.initRoutes(&(base ++ [_]@import("../testkit.zig").Gateway.FakeServer.Route{
+            // A template tagged tailnet joins nothing.
+            .{ .match = "GET /api2/json/nodes/pve/qemu ", .behavior = .{ .respond = .{ .body = "{\"data\":[{\"vmid\":205,\"name\":\"naboo\",\"status\":\"running\",\"tags\":\"artoo\"},{\"vmid\":9000,\"name\":\"tpl\",\"template\":1,\"tags\":\"artoo;tailnet\"}]}" } } },
+        }));
+        defer f.deinit();
+        try f.tailscaleConfig("");
+        const st, const detail = try tailscaleRow(&f);
+        try testing.expectEqualStrings("ok", st);
+        try testing.expect(std.mem.endsWith(u8, detail, "tags granted: tag:lab-router; guest tags not needed (no guest tagged tailnet)"));
+    }
+    {
+        var f: @import("../testkit.zig").Gateway = undefined;
+        try f.initRoutes(&(base ++ [_]@import("../testkit.zig").Gateway.FakeServer.Route{
+            .{ .match = "GET /api2/json/nodes/pve/qemu ", .behavior = .{ .respond = .{ .body = "{\"data\":[{\"vmid\":205,\"name\":\"naboo\",\"status\":\"running\",\"tags\":\"artoo;tailnet\"},{\"vmid\":206,\"name\":\"hoth\",\"status\":\"stopped\",\"tags\":\"tailnet\"}]}" } } },
+        }));
+        defer f.deinit();
+        try f.tailscaleConfig("");
+        const st, const detail = try tailscaleRow(&f);
+        try testing.expectEqualStrings("warning", st);
+        try testing.expect(std.mem.endsWith(u8, detail, "tags missing: tag:lab-guest (for the guests tagged tailnet: naboo, hoth)"));
+    }
+    {
+        // Proxmox cannot list the guests: every guest tag counts, as before.
+        var f: @import("../testkit.zig").Gateway = undefined;
+        try f.initRoutes(&(base ++ [_]@import("../testkit.zig").Gateway.FakeServer.Route{
+            .{ .match = "GET /api2/json/nodes/pve/qemu ", .behavior = .{ .respond = .{ .status = 500, .body = "{\"data\":null}" } } },
+        }));
+        defer f.deinit();
+        try f.tailscaleConfig("");
+        const st, const detail = try tailscaleRow(&f);
+        try testing.expectEqualStrings("warning", st);
+        try testing.expect(std.mem.endsWith(u8, detail, "tags missing: tag:lab-guest"));
+    }
+}
+
 test "doctor --connect: a stored policy client is exchanged with its own ID and secret" {
     var f: @import("../testkit.zig").Gateway = undefined;
     try f.initRoutes(&.{
         .{ .match = "/v1/info", .behavior = .{ .respond = .{ .body = "{\"applicationVersion\":\"10.6.106\"}" } } },
         .{ .match = "/version", .behavior = .{ .respond = .{ .body = "{\"data\":{\"version\":\"9.2.21\"}}" } } },
+        tailnet_guest,
         .{ .match = "/zones", .behavior = .{ .respond = .{ .body = "{\"success\":true,\"errors\":[],\"messages\":[],\"result\":[{\"id\":\"Z1\",\"name\":\"example.com\",\"account\":{\"id\":\"A1\"}}],\"result_info\":{\"page\":1,\"per_page\":100,\"count\":1,\"total_count\":1}}" } } },
         .{ .match = "/tokens/verify", .behavior = .{ .respond = .{ .body = "{\"success\":true,\"errors\":[],\"messages\":[],\"result\":{\"id\":\"T1\",\"status\":\"active\"}}" } } },
         .{ .match = "POST /oauth/token", .behavior = .{ .respond = .{ .body = "{\"access_token\":\"a1\",\"scope\":\"devices:core devices:routes auth_keys dns policy_file:read\"}" } } },
@@ -499,6 +595,7 @@ test "doctor --connect: a main client that may write the policy, or shares the p
             try f.initRoutes(&.{
                 .{ .match = "/v1/info", .behavior = .{ .respond = .{ .body = "{\"applicationVersion\":\"10.6.106\"}" } } },
                 .{ .match = "/version", .behavior = .{ .respond = .{ .body = "{\"data\":{\"version\":\"9.2.21\"}}" } } },
+                tailnet_guest,
                 .{ .match = "/zones", .behavior = .{ .respond = .{ .body = "{\"success\":true,\"errors\":[],\"messages\":[],\"result\":[{\"id\":\"Z1\",\"name\":\"example.com\",\"account\":{\"id\":\"A1\"}}],\"result_info\":{\"page\":1,\"per_page\":100,\"count\":1,\"total_count\":1}}" } } },
                 .{ .match = "/tokens/verify", .behavior = .{ .respond = .{ .body = "{\"success\":true,\"errors\":[],\"messages\":[],\"result\":{\"id\":\"T1\",\"status\":\"active\"}}" } } },
                 .{ .match = "POST /oauth/token", .behavior = .{ .respond = .{ .body = body } } },
@@ -525,6 +622,7 @@ test "doctor --connect: a rejected Tailscale client fails without echoing the se
     try f.initRoutes(&.{
         .{ .match = "/v1/info", .behavior = .{ .respond = .{ .body = "{\"applicationVersion\":\"10.6.106\"}" } } },
         .{ .match = "/version", .behavior = .{ .respond = .{ .body = "{\"data\":{\"version\":\"9.2.21\"}}" } } },
+        tailnet_guest,
         .{ .match = "/zones", .behavior = .{ .respond = .{ .body = "{\"success\":true,\"errors\":[],\"messages\":[],\"result\":[{\"id\":\"Z1\",\"name\":\"example.com\",\"account\":{\"id\":\"A1\"}}],\"result_info\":{\"page\":1,\"per_page\":100,\"count\":1,\"total_count\":1}}" } } },
         .{ .match = "/tokens/verify", .behavior = .{ .respond = .{ .body = "{\"success\":true,\"errors\":[],\"messages\":[],\"result\":{\"id\":\"T1\",\"status\":\"active\"}}" } } },
         .{ .match = "POST /oauth/token", .behavior = .{ .respond = .{ .status = 401, .body = "{\"message\":\"invalid client credentials\"}" } } },
