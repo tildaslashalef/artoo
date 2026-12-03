@@ -69,7 +69,7 @@ Dry run: nothing was sent.
 | **Reach the lab from away**: a Tailscale subnet router guest, the tailnet's devices, routes, split DNS and policy | `router setup`, `ts …` |
 | **Watch the lab**: a watchdog guest with VictoriaMetrics, Loki, Grafana and ntfy; metrics and logs from every guest and the host, alerts on your phone | `watch setup`, `watch enroll`, `status` |
 | **Drive the gateway** through UniFi's Integration API, every endpoint checked against the official OpenAPI export | `gw …`, `dns …` |
-| **Run coding agents on guests** with [Rex](https://www.superlogical.com/rex) (experimental, see below) | `vm new --rex`, `rex setup`, `rex status`, `rex hosts sync` |
+| **Run coding agents on guests** with [Rex](https://www.superlogical.com/rex) (experimental, see below) | `vm new --rex`, `rex setup`, `rex status`, `rex restart`, `rex hosts sync` |
 
 It is scriptable and agent-friendly: stable exit codes, `-o json` with a
 versioned envelope, help generated from the command table, and shell
@@ -107,15 +107,16 @@ artoo rex status hoth         # package, apt source, server, skills, profile, pe
 - **A channel per guest**: `rex.channel` sets the suite every guest
   follows (`preview` by default), and a guest's Proxmox tag
   `rex-snapshot` or `rex-stable` picks its own, for a canary. `rex
-  status` flags a guest on the wrong suite, `rex setup` moves it, and
-  `vm upgrade` installs the new build.
+  status` flags a guest on the wrong suite, `rex setup` moves it,
+  `vm upgrade` installs the new build, and `rex restart` moves the
+  running server to it once no agent is busy there.
 - **One agent setup on every guest**: point `agents.profile` at a
   directory (your skills, `CLAUDE.md`, settings) and `rex setup` copies it
   to each guest, merging JSON settings with what the guest already has.
 - **Permissions follow reach**: a fenced guest with no SSH keys lets the
   agents run without asking; every other guest keeps them asking.
-- **The lab knows an agent is working**: `vm reboot --pending` skips a
-  guest whose agent is busy, `vm upgrade` names them, `vm verify` shows
+- **The lab knows an agent is working**: `vm reboot --pending` and `rex
+  restart` skip a guest whose agent is busy, `vm upgrade` names them, `vm verify` shows
   the same rows as `rex status`, and `vm rm` and `vm rename` remove or
   rename its Rex host.
 - **Reached over SSH** (`ssh://user@guest`) through the config of

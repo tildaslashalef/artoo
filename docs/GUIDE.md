@@ -322,6 +322,7 @@ artoo config set agents.profile ~/dotfiles   # optional: rules, skills and setti
 artoo rex setup naboo -n                     # the plan: package, pins, linger, skill, profile, permissions
 artoo rex setup naboo                        # a live change: an approved plan first
 artoo rex status                             # every guest tagged rex, with the agents working there
+artoo rex restart -n                         # after a Rex upgrade: stop the old servers (a live change)
 artoo rex hosts sync -n                      # the workstation's Rex hosts for those guests
 artoo vm new hoth --rex                      # a new guest with Rex (or rex.default true)
 ```
@@ -347,7 +348,11 @@ artoo vm new hoth --rex                      # a new guest with Rex (or rex.defa
 - `vm reboot --pending` skips a guest where an agent is working or
   waiting for you; `--force-agents` (typed confirmation) reboots it
   anyway. Rex updates come with `vm upgrade`; the running server keeps
-  its sessions and takes the new version once it stops.
+  its sessions and takes the new version once it stops. `rex restart`
+  stops it on guests where the two differ, skipping one where an agent
+  is working or waiting for you: every program in its sessions ends,
+  the sessions come back with new shells, Claude Code in the same
+  conversation, and your Rex app reconnects to the new version.
 
 ### Images and templates (SPEC §9.2)
 
