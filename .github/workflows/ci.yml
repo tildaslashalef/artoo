@@ -1,10 +1,13 @@
 # artoo CI (AGENTS.md, Git): the same checks as `make test` on Linux and
-# macOS, plus a native release build. Runs on pull requests only: `main`
-# is rebase-merged from a green pull request, so it is not checked again.
+# macOS, plus a native release build. Runs on pull requests, and on pushes
+# to `main`: a branch can also land as a local fast-forward of `main`, which
+# no pull request checked, so the push itself is checked.
 # "Run workflow" (workflow_dispatch) runs it by hand on any branch.
 name: ci
 
 on:
+  push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -38,10 +41,13 @@ jobs:
 
       # AGENTS.md: no attribution in commits (scripts/hooks/commit-msg).
       - name: No attribution
-        if: github.event_name == 'pull_request'
+        if: github.event_name != 'workflow_dispatch'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          base=${{ github.event.pull_request.base.sha }}
-          if git log --format=%B "$base"..HEAD | grep -qiE '^[[:space:]]*(co-authored-by:|generated with)'; then
+          # A push that created the branch has no usable base: nothing to compare.
+          if ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then exit 0; fi
+          if git log --format=%B "$BASE"..HEAD | grep -qiE '^[[:space:]]*(co-authored-by:|generated with)'; then
             echo "a commit carries attribution (Co-Authored-By or Generated with); see AGENTS.md" >&2
             exit 1
           fi

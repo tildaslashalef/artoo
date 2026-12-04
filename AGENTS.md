@@ -127,10 +127,19 @@ exists.
 
 ## Git, branches and releases
 
-- **`main` is always green and installable.** It changes only through pull
-  requests whose CI (`.github/workflows/ci.yml`: macOS and Linux, `zig build
-  test fmt cross`) passed; CI runs on pull requests only, not again on
-  `main` after the merge.
+- **`main` is always green and installable.** A branch lands one of two
+  ways, as the operator says for that branch:
+  - **A pull request** whose CI (`.github/workflows/ci.yml`: macOS and
+    Linux, `zig build test fmt cross`) passed, merged with rebase-merge.
+  - **A local fast-forward:** the branch is rebased onto `origin/main`,
+    `make test` passes on the rebased tip, then `main` is fast-forwarded
+    to it (`git merge --ff-only`) and pushed, and the branch is deleted
+    here and on GitHub. CI runs on the push to `main`; a red run is fixed
+    at once, on a `fix/` branch landed the same way. No pull request is
+    opened.
+
+  Either way each commit keeps its own message and `main` stays linear;
+  the ruleset refuses force pushes and merge commits.
 - **Documentation-only changes go straight to `main`**: a change that
   touches only Markdown documents (`*.md`, `docs/`) — no code, build, CI,
   scripts, payload or embedded files — is committed directly on `main`
@@ -157,9 +166,10 @@ exists.
   SPEC section and approval), what is pending. Rebased on `main` before
   merging; merged with **rebase-merge** (linear history, unit commits kept).
 - **Who does what:** the agent may push its branches and open pull
-  requests. Merging into `main`, tagging, releases, force-pushes and
-  repository settings are the operator's — or the agent's only on an
-  explicit "merge"/"release" for that pull request or version.
+  requests. Merging into `main`, fast-forwarding and pushing `main`,
+  tagging, releases, force-pushes and repository settings are the
+  operator's — or the agent's only on an explicit "merge"/"release" for
+  that branch, pull request or version.
 - **Versions and releases** follow [docs/RELEASING.md](docs/RELEASING.md)
   exactly: SemVer with the annotated `vX.Y.Z` tag on `main` as the
   single source (dev builds derive the next version from it; no version
