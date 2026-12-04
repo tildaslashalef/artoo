@@ -807,7 +807,7 @@ pub const scripts = struct {
     }
     // `-G` (OpenSSH 10) needs neither host keys nor /run/sshd, which a
     // socket-activated sshd creates only on the first connection.
-    const sshd = "sshd -G 2>&1 | grep -Ei '^(permitrootlogin|passwordauthentication) '";
+    const sshd = "sshd -G 2>&1 | grep -Ei '^(permitrootlogin|passwordauthentication|kexalgorithms) '";
     const cloud_init = "cloud-init status --format json";
     fn terminfo(a: std.mem.Allocator, user: []const u8) ![]const u8 {
         return std.fmt.allocPrint(a, "test -e /etc/terminfo/x/xterm-ghostty && infocmp -x xterm-ghostty >/dev/null && runuser -u {s} -- infocmp -x xterm-ghostty >/dev/null && tput -T xterm-ghostty colors", .{user});
@@ -1192,12 +1192,47 @@ fn judgeSudo(ctx: *Context, r: agent.Result, _: []const u8, _: []const u8) !Chec
     return .{ .name = "", .status = if (ok) .ok else .failed, .detail = if (ok) "sudo -n refused without a password" else try k.clean(ctx, if (r.ok()) "sudo works without a password" else firstLine(r.err)) };
 }
 
+/// Root or password login fails. A key exchange that still accepts a
+/// classical method is a warning: guests made before the baseline limited
+/// it keep sshd's default list, which artoo does not rewrite.
 fn judgeSshd(ctx: *Context, r: agent.Result, _: []const u8, _: []const u8) !Check {
-    const ok = std.mem.find(u8, r.out, "permitrootlogin no") != null and std.mem.find(u8, r.out, "passwordauthentication no") != null;
+    const hardened = std.mem.find(u8, r.out, "permitrootlogin no") != null and std.mem.find(u8, r.out, "passwordauthentication no") != null;
     var detail: std.ArrayList(u8) = .empty;
+    var kex: ?[]const u8 = null;
     var it = std.mem.tokenizeAny(u8, r.out, "\r\n");
-    while (it.next()) |line| try detail.print(ctx.arena, "{s}{s}", .{ if (detail.items.len > 0) ", " else "", try k.clean(ctx, line) });
-    return .{ .name = "", .status = if (ok) .ok else .failed, .detail = detail.items };
+    while (it.next()) |line| {
+        if (std.mem.cutPrefix(u8, line, "kexalgorithms ")) |list| {
+            kex = list;
+            continue;
+        }
+        try detail.print(ctx.arena, "{s}{s}", .{ if (detail.items.len > 0) ", " else "", try k.clean(ctx, line) });
+    }
+    const sep = if (detail.items.len > 0) ", " else "";
+    var pq_only = false;
+    if (kex) |list| {
+        var classical: std.ArrayList(u8) = .empty;
+        var algs = std.mem.tokenizeScalar(u8, list, ',');
+        while (algs.next()) |alg| {
+            if (isPqKex(alg)) continue;
+            try classical.print(ctx.arena, "{s}{s}", .{ if (classical.items.len > 0) ", " else "", try k.clean(ctx, alg) });
+        }
+        pq_only = classical.items.len == 0;
+        if (pq_only) {
+            try detail.print(ctx.arena, "{s}key exchange post-quantum only", .{sep});
+        } else {
+            try detail.print(ctx.arena, "{s}key exchange also classical: {s}", .{ sep, classical.items });
+        }
+    } else {
+        try detail.print(ctx.arena, "{s}key exchange not read", .{sep});
+    }
+    const status: ui.style.Status = if (!hardened) .failed else if (pq_only) .ok else .warning;
+    return .{ .name = "", .status = status, .detail = detail.items };
+}
+
+/// A hybrid key exchange with a post-quantum half: ML-KEM or Streamlined
+/// NTRU Prime, each paired with X25519 or P-256.
+fn isPqKex(alg: []const u8) bool {
+    return std.mem.startsWith(u8, alg, "mlkem") or std.mem.startsWith(u8, alg, "sntrup");
 }
 
 fn judgeTerminfo(ctx: *Context, r: agent.Result, _: []const u8, _: []const u8) !Check {
@@ -1711,7 +1746,15 @@ test "judges" {
     try testing.expectEqual(ui.style.Status.ok, (try judgeAccount(&ctx, .{ .code = 0, .out = "/home/artoo:/usr/bin/fish\nartoo\n", .err = "" }, "", "")).status);
     try testing.expectEqual(ui.style.Status.ok, (try judgeSudo(&ctx, .{ .code = 1, .out = "", .err = "sudo: a password is required\n" }, "", "")).status);
     try testing.expectEqual(ui.style.Status.failed, (try judgeSudo(&ctx, .{ .code = 0, .out = "", .err = "" }, "", "")).status);
-    try testing.expectEqual(ui.style.Status.ok, (try judgeSshd(&ctx, .{ .code = 0, .out = "permitrootlogin no\npasswordauthentication no\n", .err = "" }, "", "")).status);
+    const pq = "permitrootlogin no\npasswordauthentication no\nkexalgorithms mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com\n";
+    const sshd_ok = try judgeSshd(&ctx, .{ .code = 0, .out = pq, .err = "" }, "", "");
+    try testing.expectEqual(ui.style.Status.ok, sshd_ok.status);
+    try testing.expectEqualStrings("permitrootlogin no, passwordauthentication no, key exchange post-quantum only", sshd_ok.detail);
+    const classical = try judgeSshd(&ctx, .{ .code = 0, .out = "permitrootlogin no\npasswordauthentication no\nkexalgorithms mlkem768x25519-sha256,curve25519-sha256,ecdh-sha2-nistp256\n", .err = "" }, "", "");
+    try testing.expectEqual(ui.style.Status.warning, classical.status);
+    try testing.expectEqualStrings("permitrootlogin no, passwordauthentication no, key exchange also classical: curve25519-sha256, ecdh-sha2-nistp256", classical.detail);
+    try testing.expectEqual(ui.style.Status.warning, (try judgeSshd(&ctx, .{ .code = 0, .out = "permitrootlogin no\npasswordauthentication no\n", .err = "" }, "", "")).status);
+    try testing.expectEqual(ui.style.Status.failed, (try judgeSshd(&ctx, .{ .code = 0, .out = "permitrootlogin yes\npasswordauthentication no\nkexalgorithms mlkem768x25519-sha256\n", .err = "" }, "", "")).status);
     try testing.expectEqual(ui.style.Status.ok, (try judgeTerminfo(&ctx, .{ .code = 0, .out = "256\n", .err = "" }, "", "")).status);
     try testing.expectEqual(ui.style.Status.failed, (try judgeTools(&ctx, .{ .code = 0, .out = "eza ", .err = "" }, "", "")).status);
     try testing.expectEqual(ui.style.Status.ok, (try judgeTailscale(&ctx, .{ .code = 0, .out = "{\"BackendState\":\"NeedsLogin\"}", .err = "" }, "", "")).status);
@@ -1819,7 +1862,7 @@ test "vm new: address from the pool, clone, cloud-init config, waits, pinned hos
         r(pid),                                                                                                                    r(try execStatus(a, 0, "/home/artoo:/usr/bin/fish\nartoo\n", "")),
         r(pid),                                                                                                                    r(try execStatus(a, 0, payload_out.items, "")),
         r(pid),                                                                                                                    r(try execStatus(a, 1, "", "sudo: a password is required\n")),
-        r(pid),                                                                                                                    r(try execStatus(a, 0, "permitrootlogin no\npasswordauthentication no\n", "")),
+        r(pid),                                                                                                                    r(try execStatus(a, 0, "permitrootlogin no\npasswordauthentication no\nkexalgorithms mlkem768x25519-sha256,sntrup761x25519-sha512\n", "")),
         r(pid),                                                                                                                    r(try execStatus(a, 0, "256\n", "")),
         r(pid),                                                                                                                    r(try execStatus(a, 0, "", "")),
         r(pid),                                                                                                                    r(try execStatus(a, 0, "{\"BackendState\":\"NeedsLogin\"}", "")),

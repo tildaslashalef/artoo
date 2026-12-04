@@ -651,6 +651,13 @@ where that is defined (§9.3).
   (`guests.ssh_public_key`, `~/.ssh/id_ed25519.pub`, plus
   `guests.extra_ssh_keys`), `PasswordAuthentication no`, root login
   disabled.
+- **Post-quantum SSH key exchange only.** The vendor drop-in
+  `/etc/ssh/sshd_config.d/10-artoo.conf` sets `KexAlgorithms
+  mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com`:
+  hybrids with a post-quantum half, so a session recorded today cannot be
+  decrypted later by breaking X25519 or P-256 alone. A client needs
+  OpenSSH 9.9 (ML-KEM) or 8.5 (sntrup); an older one gets "no matching key
+  exchange method". Guests made before this line keep sshd's default list.
 - **sudo asks for a password.** The vendor drop-in
   `/etc/sudoers.d/99-artoo-sudo-password` overrides cloud-init's
   `NOPASSWD` rule (sudoers applies the last match). The password is
@@ -885,7 +892,7 @@ the last column says otherwise. Any failure → exit 8.
 | cloud-init | done, not degraded | |
 | hostname | hostname and FQDN are the VM's | |
 | user account | the guest user's shell is fish; its home and the payload files are owned by it | |
-| sudo, sshd | `sudo -n` refused for the guest user; `sshd -T` shows no root and no password login | |
+| sudo, sshd | `sudo -n` refused for the guest user; `sshd -G` shows no root and no password login, and only ML-KEM or sntrup key exchange | warning: a key exchange that also accepts a classical method (a guest made before §9.1 limited it; the detail names the methods), or none read |
 | Ghostty terminfo | `infocmp -x xterm-ghostty` succeeds as the guest user **and** as root, from `/etc/terminfo`; `tput -T xterm-ghostty colors` prints 256 | |
 | tools | baseline tools present | |
 | Tailscale | installed, not enrolled. Tagged `tailnet` (§9.6): a tagged node, no accepted or advertised routes, no exit node, no Tailscale SSH (the tag on the edge or watchdog fails). Edge and watchdog: absent (§9.7, §9.9). Router: §9.8 | warning: a `tailnet` guest not enrolled yet |

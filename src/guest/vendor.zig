@@ -86,15 +86,21 @@ const dracut_no_network =
     \\
 ;
 
+/// Key exchange limited to hybrids with a post-quantum half, so a session
+/// recorded today cannot be decrypted later by breaking X25519 or P-256
+/// alone. Clients need OpenSSH 9.9 (ML-KEM) or 8.5 (sntrup).
+pub const pq_kex = "mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com";
+
 /// sshd keeps the first value it reads; `10-` comes before cloud-init's
 /// and the cloud image's drop-ins.
 const sshd =
-    \\# artoo guest baseline: key-only login, no root login
+    \\# artoo guest baseline: key-only login, no root login,
+    \\# post-quantum key exchange only
     \\PermitRootLogin no
     \\PasswordAuthentication no
     \\KbdInteractiveAuthentication no
     \\
-;
+++ "KexAlgorithms " ++ pq_kex ++ "\n";
 
 pub const Snippet = struct {
     /// `artoo-vendor-<rev>.yaml`.
@@ -304,6 +310,14 @@ test "render: deterministic, content-addressed, secret- and identity-free" {
     }
     // Every payload file is deferred (the user exists only after the init stage).
     try testing.expectEqual(payload.len, std.mem.count(u8, t, "    defer: true\n"));
+}
+
+test "sshd: key-only, no root, post-quantum key exchange only" {
+    for ([_][]const u8{
+        "PermitRootLogin no\n",
+        "PasswordAuthentication no\n",
+        "KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com\n",
+    }) |want| try testing.expect(std.mem.find(u8, sshd, want) != null);
 }
 
 test "unattended upgrades: Tailscale's origin, never a reboot" {
