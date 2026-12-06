@@ -69,7 +69,7 @@ Dry run: nothing was sent.
 | **Reach the lab from away**: a Tailscale subnet router guest, the tailnet's devices, routes, split DNS and policy | `router setup`, `ts …` |
 | **Watch the lab**: a watchdog guest with VictoriaMetrics, Loki, Grafana and ntfy; metrics and logs from every guest and the host, alerts on your phone | `watch setup`, `watch enroll`, `status` |
 | **Drive the gateway** through UniFi's Integration API, every endpoint checked against the official OpenAPI export | `gw …`, `dns …` |
-| **Run coding agents on guests** with [Rex](https://www.superlogical.com/rex) (experimental, see below) | `vm new --rex`, `rex setup`, `rex status`, `rex restart`, `rex hosts sync` |
+| **Run coding agents on guests** with [Rex](https://www.superlogical.com/rex), sessions that outlive the connection | `vm new --rex`, `rex setup`, `rex status`, `rex restart`, `rex hosts sync` |
 
 It is scriptable and agent-friendly: stable exit codes, `-o json` with a
 versioned envelope, help generated from the command table, and shell
@@ -79,36 +79,41 @@ Zig 0.17 using only the standard library, and ships as one static binary
 for macOS and Linux (arm64, x86-64) that updates itself from verified
 releases (`artoo update`).
 
-## Coding agents on guests with Rex (experimental)
-
-> **Experimental.** Rex support is new and takes shape over the coming
-> releases: commands, output and defaults may still change. Guests
-> follow Superlogical's `stable` channel unless told otherwise.
+## Coding agents on guests with Rex
 
 [Rex](https://www.superlogical.com/rex) by
 [Superlogical](https://www.superlogical.com) is a terminal and
 multiplexer whose server runs on the guest and whose client runs on your
-workstation, so a session (and the agent in it) outlives the connection.
-artoo turns an ordinary guest into a place to run coding agents:
+workstation, so a session, and the agent working in it, outlives the
+connection. It is my everyday terminal, and it is how I run coding
+agents in the lab: each one works in a Rex session on its own guest, and
+I attach to it from the workstation when I want to watch, steer or take
+over.
+
+artoo turns an ordinary guest into that kind of place in one command:
 
 ```sh
 artoo vm new hoth --rex       # a new guest with Rex, or 'artoo rex setup hoth' for an existing one
 artoo rex hosts sync          # add every Rex guest to the workstation's Rex hosts
 artoo rex status hoth         # package, apt source, server, skills, profile, permissions, agents at work
+artoo rex restart hoth        # after 'vm upgrade': the next connection runs the new Rex
 ```
 
-- **Rex from its signed apt repository**, pinned so Ubuntu's unrelated
-  `rex` never wins, with linger so sessions survive logout and the
-  terminfo. Claude Code gets Rex's agent skill; Antigravity (`agy`) gets
-  the same through an artoo bridge that reports its sessions to Rex. You
-  install and sign in to the agents yourself; artoo never touches their
-  credentials.
-- **A channel per guest**: `rex.channel` sets the suite every guest
-  follows (`stable` by default), and a guest's Proxmox tag
-  `rex-preview` or `rex-snapshot` picks its own, for a canary. `rex
-  status` flags a guest on the wrong suite, `rex setup` moves it,
-  `vm upgrade` installs the new build, and `rex restart` moves the
-  running server to it once no agent is busy there.
+With `rex.default: true` in the config, `vm new` sets Rex up on every
+ordinary guest it creates (`--no-rex` opts out).
+
+- **Rex from its signed apt repository, on the `stable` channel**,
+  pinned so Ubuntu's unrelated `rex` never wins, with linger so
+  sessions survive logout and the terminfo. Claude Code gets Rex's
+  agent skill; Antigravity (`agy`) gets the same through an artoo bridge
+  that reports its sessions to Rex. You install and sign in to the
+  agents yourself; artoo never touches their credentials.
+- **Upgrades you choose**: Rex updates arrive with `vm upgrade`, never
+  unattended. `rex restart` then moves the running server to the new
+  build, but only once no agent is busy there. `rex.channel` picks the
+  suite every guest follows (`stable` by default), and a guest's Proxmox
+  tag `rex-preview` or `rex-snapshot` makes it a canary; `rex status`
+  flags a guest on the wrong suite and `rex setup` moves it.
 - **One agent setup on every guest**: point `agents.profile` at a
   directory (your skills, `CLAUDE.md`, settings) and `rex setup` copies it
   to each guest, merging JSON settings with what the guest already has.
