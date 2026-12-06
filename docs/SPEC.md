@@ -3437,8 +3437,9 @@ copies it, and copies it again after it changes.
 
 | Profile path | Guest path |
 | --- | --- |
+| `tiers.json` | `~/.agents/tiers.json` (must be a JSON object) |
 | `rules/AGENTS.md` | `~/.claude/CLAUDE.md`, and `~/.gemini/config/AGENTS.md` when `agy` is present |
-| `skills/NAME/**` | `~/.claude/skills/NAME/**`, and `~/.gemini/config/skills/NAME/**` when `agy` is present (`skills/rex` is skipped: `rex skill setup` owns it) |
+| `skills/NAME/**` | `~/.agents/skills/NAME/**`, `~/.claude/skills/NAME/**`, and `~/.gemini/config/skills/NAME/**` when `agy` is present (`skills/rex` is skipped: `rex skill setup` owns it) |
 | `claude/settings.json` | merged into `~/.claude/settings.json` |
 | `claude/**` (other files; a top-level `claude/README.md` skipped) | `~/.claude/**` |
 | `agy/settings.json` | merged into `~/.gemini/antigravity-cli/settings.json` |
@@ -3477,7 +3478,7 @@ one would reach outside it. Files keep their executable bit (0755, else
   `.credentials.json`, `credentials`, `credentials.json`,
   `oauth_creds.json`, `.netrc`, `.env`, `.envrc`, `.env.*`, `*.pem`,
   `*.key`, `*.p12`, `*.pfx`, `id_*` without `.pub`, a symbolic link, any
-  file containing `PRIVATE KEY`, a merged JSON file (`claude/settings.json`,
+  file containing `PRIVATE KEY`, invalid or non-object `tiers.json`, a merged JSON file (`claude/settings.json`,
   `agy/settings.json`, `agy/hooks.json`) whose `env` names a variable
   that looks like a secret (containing `KEY`, `TOKEN`, `SECRET`,
   `PASSWORD`, `PASSWD` or `CREDENTIAL`, in any case), two profile files that land on one guest

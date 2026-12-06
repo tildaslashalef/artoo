@@ -142,6 +142,8 @@ pub fn load(ctx: *Context, configured: []const u8) !Profile {
 
 /// Where a profile file goes.
 const Mapping = union(enum) {
+    /// tiers.json (top-level).
+    tiers,
     /// rules/AGENTS.md.
     rules,
     /// skills/NAME/** (the path below skills/).
@@ -178,6 +180,13 @@ const Builder = struct {
             parts[n] = p;
         };
         const top = parts[0];
+        if (n == 1 and std.mem.eql(u8, top, "tiers.json")) {
+            return switch (e.kind) {
+                .file => .{ .file = .tiers },
+                .sym_link => b.refuse(e.path, "a symbolic link", .{}),
+                else => b.refuse(e.path, "not a regular file", .{}),
+            };
+        }
         const area = for ([_][]const u8{ "rules", "skills", "claude", "agy" }) |x| {
             if (std.mem.eql(u8, top, x)) break true;
         } else false;
@@ -245,11 +254,20 @@ const Builder = struct {
         };
         const base: Entry = .{ .source = path, .target = "", .content = content, .exec = exec };
         switch (m) {
+            .tiers => {
+                const v = std.json.parseFromSliceLeaky(Value, a, content, .{ .parse_numbers = false }) catch
+                    return b.refuse(path, "not valid JSON", .{});
+                if (v != .object) return b.refuse(path, "not a JSON object", .{});
+                var e2 = base;
+                e2.exec = false;
+                try b.put(e2, ".agents/tiers.json", false);
+            },
             .rules => {
                 try b.put(base, ".claude/CLAUDE.md", false);
                 try b.put(base, ".gemini/config/AGENTS.md", true);
             },
             .skill => |rest| {
+                try b.put(base, try std.fmt.allocPrint(a, ".agents/skills/{s}", .{rest}), false);
                 try b.put(base, try std.fmt.allocPrint(a, ".claude/skills/{s}", .{rest}), false);
                 try b.put(base, try std.fmt.allocPrint(a, ".gemini/config/skills/{s}", .{rest}), true);
             },
@@ -1034,6 +1052,7 @@ test "load: maps the layout, keeps the executable bit, ignores the rest and skip
     try mkfile(d, ".DS_Store", "x");
     try mkfile(d, ".git/config", "[core]\n");
     try mkfile(d, "fish/config.fish", "set -g x 1\n");
+    try mkfile(d, "tiers.json", "{\"version\":1}\n");
     try mkfile(d, "rules/AGENTS.md", "# Rules\n");
     try mkfile(d, "rules/notes.md", "ignored\n");
     try mkfile(d, "skills/README.md", "not a skill\n");
@@ -1053,6 +1072,9 @@ test "load: maps the layout, keeps the executable bit, ignores the rest and skip
     var targets: std.ArrayList(u8) = .empty;
     for (p.entries) |e| try targets.print(a, "{s} {s}{s}{s}\n", .{ e.mode(), e.target, if (e.agy_only) " agy" else "", if (e.merge != null) " merge" else "" });
     try testing.expectEqualStrings(
+        \\0644 .agents/skills/demo/SKILL.md
+        \\0755 .agents/skills/demo/scripts/run.sh
+        \\0644 .agents/tiers.json
         \\0644 .claude/CLAUDE.md
         \\0644 .claude/agents/helper.md
         \\0644 .claude/settings.json merge
@@ -1066,9 +1088,11 @@ test "load: maps the layout, keeps the executable bit, ignores the rest and skip
         \\0755 .gemini/config/skills/demo/scripts/run.sh agy
         \\
     , targets.items);
-    try testing.expectEqual(@as(usize, 8), p.files);
+    try testing.expectEqual(@as(usize, 9), p.files);
+    try testing.expectEqualStrings("{\"version\":1}\n", findEntry(p, ".agents/tiers.json").?.content);
     try testing.expectEqualStrings("# Rules\n", findEntry(p, ".claude/CLAUDE.md").?.content);
     try testing.expectEqualStrings("skills/demo/scripts/run.sh", findEntry(p, ".claude/skills/demo/scripts/run.sh").?.source);
+    try testing.expectEqualStrings("skills/demo/scripts/run.sh", findEntry(p, ".agents/skills/demo/scripts/run.sh").?.source);
 }
 
 test "load: every refusal names the file, never its content" {
@@ -1088,6 +1112,8 @@ test "load: every refusal names the file, never its content" {
         .{ .path = "skills/demo/notes.md", .data = "-----BEGIN OPENSSH PRIVATE KEY-----\n" ++ secret, .want = "skills/demo/notes.md is refused (it contains a private key)" },
         .{ .path = "rules/AGENTS.md", .data = "-----BEGIN RSA PRIVATE KEY-----\n" ++ secret, .want = "rules/AGENTS.md is refused (it contains a private key)" },
         .{ .path = "claude/settings.json", .data = "{\"x\": \"" ++ secret, .want = "claude/settings.json is refused (not valid JSON)" },
+        .{ .path = "tiers.json", .data = "{\"x\": \"" ++ secret, .want = "tiers.json is refused (not valid JSON)" },
+        .{ .path = "tiers.json", .data = "[\"" ++ secret ++ "\"]", .want = "tiers.json is refused (not a JSON object)" },
         .{ .path = "agy/hooks.json", .data = "[\"" ++ secret ++ "\"]", .want = "agy/hooks.json is refused (not a JSON object)" },
         .{ .path = "claude/.netrc", .data = secret, .want = "claude/.netrc is refused (an agent credential file)" },
         .{ .path = "agy/oauth_creds.json", .data = secret, .want = "agy/oauth_creds.json is refused (an agent credential file)" },
