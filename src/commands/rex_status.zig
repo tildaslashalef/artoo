@@ -308,9 +308,9 @@ test "rex status: the apt source row follows the guest's tag rex-<channel>, else
     try testing.expectEqual(Exit.ok, g.h.run(&r, "rex status"));
     try expectAll(g.h.stdout(), &.{
         "apt source   ✓ ok           suite snapshot (tag rex-snapshot)\n",
-        "apt source   ▲ warning      suite snapshot, not preview — 'artoo rex setup hoth'\n",
+        "apt source   ▲ warning      suite snapshot, not stable — 'artoo rex setup hoth'\n",
         "apt source   ▲ warning      its tags name two Rex channels (rex-preview, rex-snapshot); keep one (its Proxmox tags)\n",
-        "apt source   ▲ warning      suite preview, but not the file 'rex setup' writes — 'artoo rex setup endor'\n",
+        "apt source   ▲ warning      suite stable, but not the file 'rex setup' writes — 'artoo rex setup endor'\n",
     });
     try testing.expectEqual(@as(usize, 0), g.srv.unused());
 }

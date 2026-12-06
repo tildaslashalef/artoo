@@ -589,7 +589,7 @@ pub fn sample(a: std.mem.Allocator, opts: struct {
     other_priority: ?i64 = -1,
     pin_file: []const u8 = "upstream",
     sources_file: bool = true,
-    suite: []const u8 = "preview",
+    suite: []const u8 = "stable",
     /// Null: the file `rex setup` writes for `suite` on amd64.
     sources_sha256: ?[]const u8 = null,
     linger: bool = true,

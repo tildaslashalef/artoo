@@ -418,7 +418,7 @@ with its default:
 | `guests.fence_allow_out` | empty | fenced guests' outbound exceptions, `VM PEER PROTO PORTS` entries separated by `;` (§9.11) |
 | `guests.snapshot_keep` | `2` | 1–10: artoo-owned snapshots (`artoo-…`) a guest may hold; `--snapshot` refuses at the cap, `vm snap prune` keeps this many (§9.16) |
 | `guests.snapshot_max_age_days` | `14` | 1–365: an older artoo-owned snapshot is a warning in `status`, `vm verify` and `vm snap ls`, and `vm snap prune` selects it (§9.16) |
-| `rex.channel` | `preview` | Rex's apt suite: `preview`, `snapshot` or `stable`; a guest's tag `rex-<channel>` overrides it (§18.2) |
+| `rex.channel` | `stable` | Rex's apt suite: `stable`, `preview` or `snapshot`; a guest's tag `rex-<channel>` overrides it (§18.2) |
 | `rex.default` | `false` | `vm new` sets up Rex on ordinary guests (§18.2) |
 | `agents.profile` | empty | the agent profile's directory on the workstation; empty: none (§18.5) |
 
@@ -3317,7 +3317,7 @@ packages, files and CLI: [API.md](API.md) §5.
   (`~/.claude/.credentials.json`, `~/.gemini/` OAuth state).
 - **Updates.** Rex updates arrive with `vm upgrade` (§9.12), not with
   unattended upgrades, which install only Ubuntu's release and
-  `-security` pockets (§9.1): a preview's changes are the operator's to
+  `-security` pockets (§9.1): a new build's changes are the operator's to
   take. A personal server keeps running, with its
   sessions, after an upgrade and runs the new version once it stops
   (`rex status` says when the two differ). `vm upgrade` never restarts
@@ -3329,7 +3329,7 @@ packages, files and CLI: [API.md](API.md) §5.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `rex.channel` | `preview` | apt suite: `preview`, `snapshot` or `stable`. `rex setup` writes it; a change takes effect on the next `rex setup`. A guest with the Proxmox tag `rex-preview`, `rex-snapshot` or `rex-stable` follows that suite instead (a canary ahead of the others, say); the operator sets the tag (`vm set VM tags=…`), artoo only reads it. |
+| `rex.channel` | `stable` | apt suite: `stable` (tagged releases), `preview` or `snapshot`. `rex setup` writes it; a change takes effect on the next `rex setup`. A guest with the Proxmox tag `rex-preview`, `rex-snapshot` or `rex-stable` follows that suite instead (a canary ahead of the others, say); the operator sets the tag (`vm set VM tags=…`), artoo only reads it. |
 | `rex.default` | `false` | `true`: `vm new` sets up Rex on every ordinary guest it creates (`--no-rex` opts out); `false`: only with `--rex`. |
 | `agents.profile` | empty | the agent profile's directory on the workstation (§18.5); empty: no profile. |
 

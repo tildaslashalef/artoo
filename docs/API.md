@@ -357,7 +357,9 @@ Checked against Rex Server & CLI preview.23 and Rex for Mac preview.34,
 from Superlogical's documentation and the packages themselves (SPEC §18).
 
 - **apt:** `https://pkgs.superlogical.com/rex/apt`, suites `stable`,
-  `preview`, `snapshot`, component `main`. Keyring
+  `preview`, `snapshot`, component `main`; `stable` carries tagged
+  releases from Server & CLI 1.0.0 (2026-12-03), and its `InRelease` is
+  signed by the same key as the other suites (checked 2026-12-06). Keyring
   `https://pkgs.superlogical.com/rex/keys/rex-archive-keyring.gpg`
   (binary, 2854 bytes, SHA-256
   `07a92e758ac2fc189efa17c24bf3df70d75e4216f6c262283a5c812377deb83e`; the

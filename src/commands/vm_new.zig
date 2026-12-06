@@ -2036,7 +2036,7 @@ test "vm new --rex -n: the plan shows Rex; rex.default picks it, --no-rex drops 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const row = "Rex            (none) → rex setup: Rex (preview), linger, terminfo, agent skill, agy bridge, agent profile and permissions, tag rex\n";
+    const row = "Rex            (none) → rex setup: Rex (stable), linger, terminfo, agent skill, agy bridge, agent profile and permissions, tag rex\n";
     try testing.expect(std.mem.find(u8, try rexPlan(a, " --rex", false), row) != null);
     try testing.expect(std.mem.find(u8, try rexPlan(a, "", true), row) != null);
     try testing.expect(std.mem.find(u8, try rexPlan(a, " --no-rex", true), "Rex ") == null);

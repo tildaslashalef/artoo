@@ -104,7 +104,7 @@ pub const Config = struct {
     /// Rex on ordinary guests.
     pub const Rex = struct {
         /// The apt suite `rex setup` writes.
-        channel: RexChannel = .preview,
+        channel: RexChannel = .stable,
         /// `vm new` sets Rex up unless `--no-rex`.
         default: bool = false,
     };

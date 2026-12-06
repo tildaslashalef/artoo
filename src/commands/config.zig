@@ -396,7 +396,7 @@ test "config: show renders sections, marks defaults" {
         \\  snapshot_max_age_days  14  (default)
         \\
         \\Rex (rex)
-        \\  channel                preview  (default)
+        \\  channel                stable  (default)
         \\  default                false  (default)
         \\
         \\Coding agents (agents)

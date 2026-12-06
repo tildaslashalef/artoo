@@ -856,7 +856,7 @@ pub const Fixture = struct {
     key: []const u8 = keyring_sha256,
     sources_hash: ?[]const u8 = null,
     /// The suite the guest's source names (its hash follows unless set).
-    suite: []const u8 = "preview",
+    suite: []const u8 = "stable",
     pin_hash: ?[]const u8 = null,
     pkg: []const u8 = "installed|0.1.0~alpha.23|Superlogical <packages@superlogical.com>",
     linger: bool = true,
@@ -899,7 +899,7 @@ pub const test_vm: vms.Vm = .{ .vmid = 201, .name = "naboo", .status = "running"
 fn judged(a: Allocator, f: Fixture, tags: []const u8) !Guest {
     var v = test_vm;
     v.tags = tags;
-    var g: Guest = .{ .vm = v, .user = "artoo", .channel = "preview", .state = try parseState(a, try f.out()) };
+    var g: Guest = .{ .vm = v, .user = "artoo", .channel = "stable", .state = try parseState(a, try f.out()) };
     try judge(a, &g);
     return g;
 }
@@ -970,7 +970,7 @@ test "judge: a profile that writes ~/.claude names Claude before Rex can detect 
     const a = arena.allocator();
     const f: Fixture = .{ .a = a, .skill = "{\"harnesses\":[{\"id\":\"claude\",\"detected\":false,\"items\":[{\"kind\":\"skill\",\"state\":\"missing\"},{\"kind\":\"hook\",\"state\":\"missing\"}]},{\"id\":\"pi\",\"detected\":false,\"items\":[{\"kind\":\"skill\",\"state\":\"missing\"}]}]}" };
     const entries = [_]profile.Entry{.{ .source = "rules/AGENTS.md", .target = ".claude/CLAUDE.md", .content = "x" }};
-    var g: Guest = .{ .vm = test_vm, .user = "artoo", .channel = "preview", .state = try parseState(a, try f.out()), .agent_profile = .{ .dir = "/p", .entries = &entries, .files = 1, .bytes = 1 } };
+    var g: Guest = .{ .vm = test_vm, .user = "artoo", .channel = "stable", .state = try parseState(a, try f.out()), .agent_profile = .{ .dir = "/p", .entries = &entries, .files = 1, .bytes = 1 } };
     try judge(a, &g);
     try testing.expectEqualStrings("rex skill setup --session-naming --agent claude", g.has(.skill).?.to);
     // Without a profile, nothing is detected and nothing is named.
@@ -1003,7 +1003,7 @@ test "judge: a missing user or architecture refuses" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var g: Guest = .{ .vm = test_vm, .user = "artoo", .channel = "preview", .state = try parseState(a, "key -\narch amd64\nuid \n") };
+    var g: Guest = .{ .vm = test_vm, .user = "artoo", .channel = "stable", .state = try parseState(a, "key -\narch amd64\nuid \n") };
     try judge(a, &g);
     try testing.expectEqualStrings("the user artoo does not exist on the guest", g.refused.?);
     g.state = try parseState(a, "uid 1000\narch \n");

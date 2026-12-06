@@ -312,7 +312,7 @@ test "rex setup -n: the guest's tag rex-snapshot chooses its suite over rex.chan
     defer g.deinit();
     try testing.expectEqual(testkit.Exit.ok, g.h.run(&root, "rex setup naboo -n"));
     try expectLines(g.h.stdout(), &.{
-        "naboo apt source  suite preview, differs → suite snapshot (tag rex-snapshot), amd64 (/etc/apt/sources.list.d/rex.sources), then apt-get update",
+        "naboo apt source  suite stable, differs → suite snapshot (tag rex-snapshot), amd64 (/etc/apt/sources.list.d/rex.sources), then apt-get update",
         "Dry run: nothing was sent.",
     });
     try testing.expectEqual(testkit.Exit.refused, g.h.run(&root, "rex setup hoth -y"));
@@ -450,7 +450,7 @@ test "rex setup: a fresh guest installs Rex, decides terminfo and the skill afte
     try testing.expectEqual(@as(usize, 0), g.srv.unused());
     const out = g.h.stdout();
     try expectLines(out, &.{
-        "naboo package      (none) → rex from pkgs.superlogical.com (preview)",
+        "naboo package      (none) → rex from pkgs.superlogical.com (stable)",
         "naboo terminfo     (none) → rex terminfo setup --system, unless Ready (read after the install)",
         "naboo apt key      done  /etc/apt/keyrings/rex-archive-keyring.gpg",
         "naboo package      done  rex 0.1.0~alpha.23",

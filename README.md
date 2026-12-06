@@ -82,9 +82,8 @@ releases (`artoo update`).
 ## Coding agents on guests with Rex (experimental)
 
 > **Experimental.** Rex support is new and takes shape over the coming
-> releases: commands, output and defaults may still change. Rex itself
-> is in preview; guests follow Superlogical's `preview` channel unless
-> told otherwise.
+> releases: commands, output and defaults may still change. Guests
+> follow Superlogical's `stable` channel unless told otherwise.
 
 [Rex](https://www.superlogical.com/rex) by
 [Superlogical](https://www.superlogical.com) is a terminal and
@@ -105,8 +104,8 @@ artoo rex status hoth         # package, apt source, server, skills, profile, pe
   install and sign in to the agents yourself; artoo never touches their
   credentials.
 - **A channel per guest**: `rex.channel` sets the suite every guest
-  follows (`preview` by default), and a guest's Proxmox tag
-  `rex-snapshot` or `rex-stable` picks its own, for a canary. `rex
+  follows (`stable` by default), and a guest's Proxmox tag
+  `rex-preview` or `rex-snapshot` picks its own, for a canary. `rex
   status` flags a guest on the wrong suite, `rex setup` moves it,
   `vm upgrade` installs the new build, and `rex restart` moves the
   running server to it once no agent is busy there.
