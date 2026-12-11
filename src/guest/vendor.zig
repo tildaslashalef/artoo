@@ -32,6 +32,7 @@ pub const payload = [_]File{
     .{ .path = ".config/fish/functions/killport.fish", .bytes = @embedFile("payload/fish/functions/killport.fish") },
     .{ .path = ".config/fish/functions/myip.fish", .bytes = @embedFile("payload/fish/functions/myip.fish") },
     .{ .path = ".config/fish/functions/ports.fish", .bytes = @embedFile("payload/fish/functions/ports.fish") },
+    .{ .path = ".config/fish/functions/smbmount.fish", .bytes = @embedFile("payload/fish/functions/smbmount.fish") },
     .{ .path = ".config/fish/functions/ts.fish", .bytes = @embedFile("payload/fish/functions/ts.fish") },
     .{ .path = ".config/fish/functions/upd.fish", .bytes = @embedFile("payload/fish/functions/upd.fish") },
     .{ .path = ".config/tmux/tmux.conf", .bytes = @embedFile("payload/tmux/tmux.conf") },

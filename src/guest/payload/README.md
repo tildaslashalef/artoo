@@ -32,6 +32,7 @@ vendor` prints it. A new file here must also be listed in `vendor.zig`.
 | `fish/functions/killport.fish` | `~artoo/.config/fish/functions/killport.fish` | show holders of a port, confirm, TERM (default) or `-f` KILL |
 | `fish/functions/myip.fish` | `~artoo/.config/fish/functions/myip.fish` | LAN addresses (`ip`) + public IP (`curl` ipify) |
 | `fish/functions/journal.fish` | `~artoo/.config/fish/functions/journal.fish` | follow a systemd unit log (`journal <unit>`), `-b` current boot |
+| `fish/functions/smbmount.fish` | `~artoo/.config/fish/functions/smbmount.fish` | persistent SMB3 mounts (`add`/`ls`/`rm`), 0600 credentials, systemd automount |
 | `fish/functions/upd.fish` | `~artoo/.config/fish/functions/upd.fish` | apt update → upgradable count → confirm upgrade → optional autoremove |
 | `tmux/tmux.conf` | `~artoo/.config/tmux/tmux.conf` | fish as default shell (no `default-command`) |
 | `starship.toml` | `~artoo/.config/starship.toml` | Gruvbox prompt |
