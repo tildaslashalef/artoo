@@ -48,6 +48,12 @@ pub fn listStarted(c: *pve.Client, limit: u32, since: i64, until: i64) ![]Task {
     return collect(c, try c.nodePath("/tasks?limit={d}&source=all&since={d}&until={d}", .{ limit, @max(since, 0), @max(until, 0) }));
 }
 
+/// Recent tasks of one type (`vzdump`, …), running or finished, newest
+/// first.
+pub fn listType(c: *pve.Client, limit: u32, comptime kind: []const u8) ![]Task {
+    return collect(c, try c.nodePath("/tasks?limit={d}&source=all&typefilter=" ++ kind, .{limit}));
+}
+
 fn collect(c: *pve.Client, path: []const u8) ![]Task {
     const ctx = c.ctx;
     var out: std.ArrayList(Task) = .empty;

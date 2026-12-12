@@ -11,6 +11,8 @@ const ui = @import("../ui.zig");
 const pve = @import("../pve/client.zig");
 const tasks = @import("../pve/task.zig");
 const vms = @import("../pve/vm.zig");
+const bk = @import("../pve/backup.zig");
+const backup = @import("backup.zig");
 const agent = @import("../pve/agent.zig");
 const unifi = @import("../unifi/client.zig");
 const dns = @import("../unifi/dns.zig");
@@ -742,6 +744,8 @@ const CloneOp = struct {
     word: []const u8,
     new_name: []const u8,
     want_id: ?u32,
+    /// `--backup`: the copy joins this pool (`backup.pool`).
+    backup_pool: ?[]const u8 = null,
     risk: ui.blocks.Risk = .normal,
     api: ui.json.Target = .pve,
     target: []const u8 = "",
@@ -765,6 +769,7 @@ const CloneOp = struct {
                 return ctx.fail(error.Refused, "VMID {d} is taken", .{id});
             op.new_id = id;
         } else op.new_id = try vms.freeVmid(c, 200);
+        if (op.backup_pool) |pool_id| _ = try backup.readPool(c, pool_id);
         op.target = op.new_name;
         op.state = try std.fmt.allocPrint(ctx.arena, "{d}:{d}", .{ op.src.?.vmid, op.new_id });
     }
@@ -772,13 +777,18 @@ const CloneOp = struct {
     pub fn plan(op: *CloneOp, ctx: *Context) !?exec.Plan {
         const a = ctx.arena;
         const s = op.src.?;
+        var changes: std.ArrayList(ui.blocks.Change) = .empty;
+        try changes.appendSlice(a, &.{
+            .{ .field = "VM", .from = null, .to = try std.fmt.allocPrint(a, "{d} {s}", .{ op.new_id, op.new_name }) },
+            .{ .field = "disks", .from = null, .to = try std.fmt.allocPrint(a, "full copy ({f})", .{ui.values.bytes(s.maxdisk)}) },
+        });
+        if (op.backup_pool) |p| {
+            try changes.append(a, .{ .field = "backup", .from = null, .to = try std.fmt.allocPrint(a, "pool {s}", .{p}) });
+        } else if (try backup.configured(ctx)) |p| try changes.append(a, .{ .field = "backup", .from = null, .to = try std.fmt.allocPrint(a, "none: not in pool {s} (--backup adds it)", .{p}) });
         return .{
             .action = try std.fmt.allocPrint(a, "Clone {s} ({d}) to {s} ({d})", .{ try vmLabel(ctx, s), s.vmid, op.new_name, op.new_id }),
             .target = try nodeTarget(ctx, op.c),
-            .changes = try a.dupe(ui.blocks.Change, &.{
-                .{ .field = "VM", .from = null, .to = try std.fmt.allocPrint(a, "{d} {s}", .{ op.new_id, op.new_name }) },
-                .{ .field = "disks", .from = null, .to = try std.fmt.allocPrint(a, "full copy ({f})", .{ui.values.bytes(s.maxdisk)}) },
-            }),
+            .changes = changes.items,
             .impact = try a.dupe([]const u8, &.{"Copies the source disks on Proxmox's storage; large disks take minutes"}),
             .recovery = try std.fmt.allocPrint(a, "artoo vm rm {s}", .{op.new_name}),
         };
@@ -790,12 +800,14 @@ const CloneOp = struct {
 
     pub fn send(op: *CloneOp, ctx: *Context) !void {
         const c = op.c;
-        const params = [_]pve.Param{
+        var params: std.ArrayList(pve.Param) = .empty;
+        try params.appendSlice(ctx.arena, &.{
             .{ .name = "newid", .value = try std.fmt.allocPrint(ctx.arena, "{d}", .{op.new_id}) },
             .{ .name = "name", .value = op.new_name },
             .{ .name = "full", .value = "1" },
-        };
-        op.upid = try tasks.upidOf(c, try c.send(.POST, try c.nodePath("/qemu/{d}/clone", .{op.src.?.vmid}), &params), "the clone");
+        });
+        if (op.backup_pool) |p| try params.append(ctx.arena, .{ .name = "pool", .value = p });
+        op.upid = try tasks.upidOf(c, try c.send(.POST, try c.nodePath("/qemu/{d}/clone", .{op.src.?.vmid}), params.items), "the clone");
     }
 
     pub fn track(op: *CloneOp, _: *Context) !void {
@@ -803,10 +815,13 @@ const CloneOp = struct {
     }
 
     pub fn verify(op: *CloneOp, ctx: *Context) !bool {
-        return switch (try vms.find(try vms.list(op.c), ctx.arena, try std.fmt.allocPrint(ctx.arena, "{d}", .{op.new_id}))) {
+        const made = switch (try vms.find(try vms.list(op.c), ctx.arena, try std.fmt.allocPrint(ctx.arena, "{d}", .{op.new_id}))) {
             .vm => |v| std.mem.eql(u8, v.name, op.new_name),
             else => false,
         };
+        if (!made) return false;
+        const pool_id = op.backup_pool orelse return true;
+        return (try backup.readPool(op.c, pool_id)).has(op.new_id);
     }
 
     pub fn done(op: *CloneOp) []const u8 {
@@ -824,11 +839,17 @@ pub const clone = struct {
         \\record, stored password or pinned host key. For a ready guest use
         \\'artoo vm new' instead.
         \\
+        \\Copies are often short-lived, so a copy is not backed up: --backup
+        \\adds it to backup.pool, the Proxmox pool a vzdump job backs up.
+        \\
         \\Refused when a VM of that name exists or the VMID is taken. Undo
         \\with 'artoo vm rm NEWNAME'.
     ;
     pub const positionals = [_]cli.Positional{ vm_arg, .{ .name = "NEWNAME", .help = "Name of the new VM (a DNS label)" } };
-    pub const flags = [_]cli.Flag{.{ .long = "id", .kind = .int, .metavar = "VMID", .help = "VMID for the copy (default: lowest free ≥ 200)" }};
+    pub const flags = [_]cli.Flag{
+        .{ .long = "id", .kind = .int, .metavar = "VMID", .help = "VMID for the copy (default: lowest free ≥ 200)" },
+        .{ .long = "backup", .help = "Add the copy to backup.pool, so it is backed up" },
+    };
     pub const examples = [_][]const u8{ "artoo vm clone ubuntu-2604 web-01 -n", "artoo vm clone ubuntu-2604 web-01", "artoo vm clone 9000 web-02 --id 210" };
 
     pub fn run(ctx: *Context, args: cli.Args(@This())) !void {
@@ -840,7 +861,8 @@ pub const clone = struct {
         } else null;
         var c = try pve.Client.open(ctx);
         defer c.deinit();
-        var op: CloneOp = .{ .c = &c, .word = args.pos("VM"), .new_name = new_name, .want_id = want };
+        const pool_id: ?[]const u8 = if (args.has("backup")) try backup.required(ctx) else null;
+        var op: CloneOp = .{ .c = &c, .word = args.pos("VM"), .new_name = new_name, .want_id = want, .backup_pool = pool_id };
         try exec.run(ctx, &op, .{});
     }
 };
@@ -891,6 +913,9 @@ const RmOp = struct {
     ts_note: ?[]const u8 = null,
     /// Its Rex host on this machine, when artoo recorded it.
     rex: ?rex_hosts.Recorded = null,
+    /// `backup.pool`, when the VM is in it, or why it was not checked.
+    backup_pool: ?[]const u8 = null,
+    backup_note: ?[]const u8 = null,
     ledger: exec.Ledger = .{},
 
     /// Its device on the tailnet: removed after the destroy, when it is a
@@ -956,6 +981,24 @@ const RmOp = struct {
         if (v.name.len > 0) try op.readWatch(ctx);
         if (v.name.len > 0) try op.readTailnet(ctx);
         if (v.name.len > 0) op.rex = try rex_hosts.recordedHost(ctx, v.name);
+        try op.readBackup(ctx);
+    }
+
+    /// Proxmox drops a destroyed guest from its pool; a step checks it.
+    fn readBackup(op: *RmOp, ctx: *Context) !void {
+        op.backup_pool = null;
+        const pool_id = (try backup.configured(ctx)) orelse return;
+        const p = bk.pool(op.c, pool_id) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            else => {
+                op.backup_note = try std.fmt.allocPrint(ctx.arena, "Backup pool {s} not checked: {s}", .{ pool_id, ctx.diag orelse @errorName(err) });
+                ctx.diag = null;
+                return;
+            },
+        };
+        if (p) |x| if (x.has(op.vm.?.vmid)) {
+            op.backup_pool = pool_id;
+        };
     }
 
     /// Its metrics on the watchdog: forgotten after the destroy, so alerts
@@ -1052,6 +1095,7 @@ const RmOp = struct {
         if (op.ssh_block) try changes.append(a, .{ .field = "ssh config", .from = try std.fmt.allocPrint(a, "Host {s} in {s}", .{ op.target, ssh_config.default_path }), .to = null });
         if (op.watch_vm) |w| try changes.append(a, .{ .field = "metrics", .from = try std.fmt.allocPrint(a, "{d} series with host={s} on {s}", .{ op.watch_series, op.target, w.name }), .to = null });
         if (op.ts_dev) |d| try changes.append(a, .{ .field = "tailnet device", .from = try std.fmt.allocPrint(a, "{s} ({s})", .{ try k.clean(ctx, d.name), try k.clean(ctx, d.id) }), .to = null });
+        if (op.backup_pool) |p| try changes.append(a, .{ .field = "backup pool", .from = try std.fmt.allocPrint(a, "{s} (its backups stay until the retention prunes them)", .{p}), .to = null });
         var notes: std.ArrayList([]const u8) = .empty;
         if (op.rex) |r| {
             if (r.skipped()) |why| {
@@ -1066,6 +1110,7 @@ const RmOp = struct {
         if (op.svc_note) |n| try notes.append(a, n);
         if (op.watch_note) |n| try notes.append(a, n);
         if (op.ts_note) |n| try notes.append(a, n);
+        if (op.backup_note) |n| try notes.append(a, n);
         if (op.keep_dns) try notes.append(a, "--keep-dns: DNS records are left alone.");
         try notes.append(a, "Steps run in order and stop at the first failure; nothing is undone automatically.");
         return .{
@@ -1097,6 +1142,7 @@ const RmOp = struct {
         const rex_step = if (op.rex != null) try l.add(a, rex_step_name) else null;
         const watch_step = if (op.watch_vm != null) try l.add(a, "forget in watch") else null;
         const ts_step = if (op.ts_dev != null) try l.add(a, "remove from the tailnet") else null;
+        const pool_step = if (op.backup_pool != null) try l.add(a, "leave backup pool") else null;
         errdefer {
             ctx.out.writeAll("\n") catch {};
             l.render(ctx.out, &ctx.ui) catch {};
@@ -1193,6 +1239,27 @@ const RmOp = struct {
             };
             l.set(i, .done, try k.clean(ctx, d.name));
         }
+        // Proxmox removes a destroyed guest from its pool itself; this
+        // step only reads that it did.
+        if (pool_step) |i| pool: {
+            const pool_id = op.backup_pool.?;
+            const repair = try std.fmt.allocPrint(a, "VMID {d} may stay in pool {s}; run 'artoo backup rm {d}'", .{ v.vmid, pool_id, v.vmid });
+            const p = bk.pool(c, pool_id) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => |e| return e,
+                else => {
+                    l.set(i, .failed, ctx.diag orelse @errorName(err));
+                    ctx.diag = null;
+                    try left.append(a, repair);
+                    break :pool;
+                },
+            };
+            if (p != null and p.?.has(v.vmid)) {
+                l.set(i, .failed, "still a member");
+                try left.append(a, try std.fmt.allocPrint(a, "VMID {d} stays in pool {s}; run 'artoo backup rm {d}'", .{ v.vmid, pool_id, v.vmid }));
+                break :pool;
+            }
+            l.set(i, .done, try std.fmt.allocPrint(a, "Proxmox dropped it from {s}", .{pool_id}));
+        }
         // In send, not verify, so --no-wait reports a leftover too.
         if (left.items.len > 0)
             return ctx.fail(error.Partial, "VM destroyed, but {s}", .{try std.mem.join(a, "; ", left.items)});
@@ -1269,6 +1336,8 @@ pub const rm = struct {
         \\    added it (skipped with a note without a running Rex)
         \\  - delete its metrics on the watchdog, so alerts about it resolve
         \\  - remove its device from the tailnet (lab devices only)
+        \\  - check that Proxmox took it out of backup.pool (its backups stay
+        \\    until the job's retention prunes them)
         \\
         \\Nothing is undone automatically.
         \\
@@ -2433,4 +2502,64 @@ test "vm snap prune: nothing selected is a no-op; a VM or --all, not both" {
     try testing.expectEqual(Exit.usage, g.h.run(&root, "vm snap prune web-01 --all"));
     try testing.expectEqual(Exit.usage, g.h.run(&root, "vm snap prune"));
     try testing.expectEqual(Exit.usage, g.h.run(&root, "vm snap prune web-01 --keep 11"));
+}
+
+test "vm clone --backup: the clone joins backup.pool, checked afterwards" {
+    var g: testkit.Gateway = undefined;
+    try g.init(&.{
+        .{ .respond = .{ .body = vm_cmd.resources_body } },
+        .{ .respond = .{ .body = vm_cmd.resources_body } },
+        .{ .respond = .{ .body = backup.pool_body } },
+        .{ .respond = .{ .body = upid_body } },
+        .{ .respond = .{ .body = task_ok } },
+        .{ .respond = .{ .body = "{\"data\":[{\"type\":\"qemu\",\"node\":\"pve\",\"vmid\":200,\"name\":\"web-02\",\"status\":\"stopped\"}]}" } },
+        .{ .respond = .{ .body = backup.pool_body } },
+    });
+    defer g.deinit();
+    try backup.backupConfig(&g);
+    try testing.expectEqual(Exit.ok, g.h.run(&root, "vm clone ubuntu-2604 web-02 --backup -y"));
+    try testing.expectEqualStrings("newid=200&name=web-02&full=1&pool=backup", g.body(3));
+    try testing.expect(std.mem.find(u8, g.h.stdout(), "backup  (none) → pool backup") != null);
+}
+
+test "vm clone --backup without backup.pool is a usage error" {
+    var g: testkit.Gateway = undefined;
+    try g.init(&.{});
+    defer g.deinit();
+    try testing.expectEqual(Exit.usage, g.h.run(&root, "vm clone ubuntu-2604 web-02 --backup -y"));
+    try testing.expectEqual(@as(usize, 0), g.sent());
+}
+
+test "vm rm: a guest in backup.pool; a step checks Proxmox dropped it" {
+    const R = testkit.Gateway.FakeServer.Route;
+    const r = struct {
+        fn f(match: []const u8, body: []const u8) R {
+            return .{ .match = match, .behavior = .{ .respond = .{ .body = body } } };
+        }
+    }.f;
+    const gone = "{\"data\":[{\"vmid\":100,\"name\":\"web-01\",\"status\":\"running\",\"tags\":\"artoo\"}]}";
+    const in_pool = "{\"data\":[{\"poolid\":\"backup\",\"members\":[{\"type\":\"qemu\",\"vmid\":101,\"name\":\"db-01\"}]}]}";
+    var g: testkit.Gateway = undefined;
+    try g.initRoutes(&.{
+        r("GET /api2/json/nodes/pve/qemu ", vm_cmd.resources_body),
+        r("GET /api2/json/nodes/pve/qemu/101/config", "{\"data\":{\"name\":\"db-01\",\"digest\":\"d1\"}}"),
+        // UniFi does not answer: its parts are noted, not removed.
+        .{ .match = "GET /v1/sites", .behavior = .{ .respond = .{ .status = 503, .body = "{}" } } },
+        r("GET /api2/json/nodes/pve/qemu ", vm_cmd.resources_body),
+        r("GET /api2/json/nodes/pve/qemu ", vm_cmd.resources_body),
+        r("GET /api2/json/pools?poolid=backup", in_pool),
+        r("DELETE /api2/json/nodes/pve/qemu/101?purge=1", upid_body),
+        r("/tasks/UPID", task_ok),
+        r("GET /api2/json/pools?poolid=backup", "{\"data\":[{\"poolid\":\"backup\",\"members\":[]}]}"),
+        r("GET /api2/json/nodes/pve/qemu ", gone),
+    });
+    defer g.deinit();
+    try backup.backupConfig(&g);
+    const exit = g.h.run(&root, "vm rm db-01 -y --confirm db-01");
+    if (exit != .ok) std.debug.print("stderr:\n{s}\nstdout:\n{s}\n", .{ g.h.stderr(), g.h.stdout() });
+    try testing.expectEqual(Exit.ok, exit);
+    const out = g.h.stdout();
+    try testing.expect(std.mem.find(u8, out, "backup pool  backup (its backups stay until the retention prunes them) → (removed)\n") != null);
+    try testing.expect(std.mem.find(u8, out, "✓ leave backup pool") != null);
+    try testing.expect(std.mem.find(u8, out, "Proxmox dropped it from backup") != null);
 }

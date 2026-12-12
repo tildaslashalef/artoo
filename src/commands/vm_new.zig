@@ -15,6 +15,8 @@ const ui = @import("../ui.zig");
 const pve = @import("../pve/client.zig");
 const tasks = @import("../pve/task.zig");
 const vms = @import("../pve/vm.zig");
+const bk = @import("../pve/backup.zig");
+const backup = @import("backup.zig");
 const agent = @import("../pve/agent.zig");
 const unifi = @import("../unifi/client.zig");
 const catalog = @import("../unifi/catalog.zig");
@@ -265,6 +267,8 @@ const Steps = struct {
     resize: bool = false,
     start: bool = false,
     dns: bool = false,
+    /// Continuing: the guest is not in the backup pool yet.
+    join_pool: bool = false,
 };
 
 const NewOp = struct {
@@ -278,6 +282,14 @@ const NewOp = struct {
     want_id: ?u32,
     template_word: []const u8,
     no_dns: bool,
+    /// `--no-backup`, or a rebuilt role (`--role edge|watch`): left out
+    /// of `backup.pool` (tag no-backup).
+    no_backup: bool = false,
+    /// What left it out, for the plan's note.
+    no_backup_why: []const u8 = "--no-backup",
+    /// `backup.pool`, unless --no-backup; the clone joins it.
+    backup_pool: ?[]const u8 = null,
+    backup_jobs: []const bk.Job = &.{},
     /// `artoo`, plus `role-…` with --role.
     tags: []const u8 = tag,
     risk: ui.blocks.Risk = .normal,
@@ -401,6 +413,19 @@ const NewOp = struct {
             }
         }
         op.ssh_config = try vm_ssh.present(ctx);
+        op.backup_pool = null;
+        // A guest made with --no-backup stays out when the run continues.
+        if (op.existing != null and backup.leftOut(pve.str(op.cfg, "tags") orelse "")) {
+            op.no_backup = true;
+            op.no_backup_why = "tag " ++ backup.no_backup_tag;
+        }
+        if (!op.no_backup) if (try backup.configured(ctx)) |pool_id| {
+            const p = (try bk.pool(c, pool_id)) orelse
+                return ctx.fail(error.Refused, "no pool '{s}' on Proxmox (backup.pool): create it, change backup.pool, or leave the guest out with --no-backup", .{pool_id});
+            op.backup_pool = pool_id;
+            op.backup_jobs = try bk.jobsFor(a, try bk.jobs(c), pool_id);
+            if (op.existing != null) op.steps.join_pool = !p.has(op.vmid);
+        };
         op.state = try std.fmt.allocPrint(a, "{d}:{s}:{s}", .{ op.vmid, op.address, pve.str(op.cfg, "digest") orelse "" });
     }
 
@@ -460,11 +485,13 @@ const NewOp = struct {
         try changes.append(a, .{ .field = "host key", .from = null, .to = try std.fmt.allocPrint(a, "{s} entry {s} (read through the guest agent)", .{ known_hosts.default_path, op.name }) });
         if (op.ssh_config) try changes.append(a, .{ .field = "ssh config", .from = null, .to = try std.fmt.allocPrint(a, "Host {s} in {s}", .{ op.name, ssh_config.default_path }) });
         if (op.watch_vm) |w| try changes.append(a, .{ .field = "watch", .from = null, .to = try std.fmt.allocPrint(a, "Alloy pushes metrics and the journal to {s}", .{w}) });
+        if (op.backup_pool) |pool_id| if (op.steps.clone or op.steps.join_pool) try changes.append(a, .{ .field = "backup", .from = null, .to = try backupText(ctx, pool_id, op.backup_jobs) });
         if (op.rex) try changes.append(a, .{ .field = "Rex", .from = null, .to = try std.fmt.allocPrint(a, "rex setup: Rex ({t}), linger, terminfo, agent skill, agy bridge, agent profile and permissions, tag {s}", .{ (try ctx.config()).rex.channel, rex_guest.tag }) });
         var notes: std.ArrayList([]const u8) = .empty;
         if (op.existing != null) try notes.append(a, "Continuing an interrupted 'vm new': finished steps are skipped.");
         if (op.no_dns) try notes.append(a, "--no-dns: no DNS record; reach the guest by address.");
         if (watch.unwatched(op.tags)) try notes.append(a, "--no-watch: not enrolled with the watchdog (tag " ++ watch.no_watch_tag ++ "): no metrics, journal or alerts; 'watch enroll --all' skips it.");
+        if (op.no_backup and op.existing == null) if (try backup.configured(ctx)) |pool_id| try notes.append(a, try std.fmt.allocPrint(a, "{s}: not backed up, left out of pool {s} (tag {s}); 'artoo backup add {s}' adds it later.", .{ op.no_backup_why, pool_id, backup.no_backup_tag, op.name }));
         try notes.append(a, "Cloud-init installs packages on first boot; the workflow waits for it (several minutes), then reboots the guest once if the updates ask for it.");
         try notes.append(a, "Steps run in order and stop at the first failure; nothing is undone automatically. Re-running continues.");
         return .{
@@ -488,6 +515,7 @@ const NewOp = struct {
         const l = &op.ledger;
         const s_password = if (st.password) try l.add(a, "generate password") else null;
         const s_clone = if (st.clone) try l.add(a, "clone template") else null;
+        const s_join = if (st.join_pool and op.backup_pool != null) try l.add(a, "add to backup pool") else null;
         const s_config = if (st.configure) try l.add(a, "configure cloud-init") else null;
         const s_reserve = if (st.reserve) try l.add(a, "reserve address") else null;
         const s_resize = if (st.resize) try l.add(a, "resize disk") else null;
@@ -521,13 +549,30 @@ const NewOp = struct {
         }
         if (s_clone) |i| {
             l.set(i, .unknown, "");
-            const params = [_]pve.Param{
+            var params: std.ArrayList(pve.Param) = .empty;
+            try params.appendSlice(a, &.{
                 .{ .name = "newid", .value = try std.fmt.allocPrint(a, "{d}", .{op.vmid}) },
                 .{ .name = "name", .value = op.name },
                 .{ .name = "full", .value = "1" },
-            };
-            const upid = try tasks.upidOf(c, try c.send(.POST, try c.nodePath("/qemu/{d}/clone", .{op.tmpl.vmid}), &params), "the clone");
+            });
+            // The clone joins the backup pool itself: Proxmox asks only
+            // VM.Allocate on the new VMID for it, not Pool.Allocate.
+            if (op.backup_pool) |pool_id| try params.append(a, .{ .name = "pool", .value = pool_id });
+            const upid = try tasks.upidOf(c, try c.send(.POST, try c.nodePath("/qemu/{d}/clone", .{op.tmpl.vmid}), params.items), "the clone");
             l.set(i, .done, try k.waitTask(c, upid, 1800));
+        }
+        if (s_join) |i| join: {
+            // A failure fails only this step; 'backup add' repairs it.
+            l.set(i, .unknown, "");
+            bk.setMembers(c, op.backup_pool.?, &.{op.vmid}, false) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => |e| return e,
+                else => {
+                    l.set(i, if (err == error.OutcomeUnknown) .unknown else .failed, try std.fmt.allocPrint(a, "{s}; 'artoo backup add {s}'", .{ ctx.diag orelse @errorName(err), op.name }));
+                    ctx.diag = null;
+                    break :join;
+                },
+            };
+            l.set(i, .done, op.backup_pool.?);
         }
         if (s_config) |i| {
             if (hash.len == 0) {
@@ -644,7 +689,15 @@ const NewOp = struct {
         op.checks = try runChecks(ctx, op.c, v, try vms.config(op.c, v.vmid), op.no_dns, op.watch_vm);
         try ctx.out.writeAll("\n");
         try renderChecks(ctx, op.checks);
-        return op.ledger.complete() and failures(op.checks) == 0;
+        // The pool is the intended state, so a guest that did not join it
+        // fails here although `vm verify` only warns about it.
+        var joined = true;
+        if (op.backup_pool) |pool_id| {
+            const p = try bk.pool(op.c, pool_id);
+            joined = p != null and p.?.has(op.vmid);
+            if (!joined) try ctx.out.print("\n{s} is not in pool {s}: 'artoo backup add {s}'\n", .{ op.name, pool_id, op.name });
+        }
+        return op.ledger.complete() and failures(op.checks) == 0 and joined;
     }
 
     pub fn done(op: *NewOp) []const u8 {
@@ -662,6 +715,14 @@ fn hostLine(a: std.mem.Allocator, name: []const u8, fqdn: ?[]const u8, address: 
         std.fmt.allocPrint(a, "{s},{s},{s} {s}", .{ name, f, address, key })
     else
         std.fmt.allocPrint(a, "{s},{s} {s}", .{ name, address, key });
+}
+
+/// `pool backup (job nightly: 02:30 to nas)`.
+fn backupText(ctx: *Context, pool_id: []const u8, jobs: []const bk.Job) ![]const u8 {
+    const a = ctx.arena;
+    if (jobs.len == 0) return std.fmt.allocPrint(a, "pool {s}; no backup job selects it yet", .{pool_id});
+    const j = jobs[0];
+    return std.fmt.allocPrint(a, "pool {s} (job {s} at {s} to {s})", .{ pool_id, try k.clean(ctx, j.id), if (j.schedule) |x| try k.clean(ctx, x) else "no schedule", if (j.storage) |x| try k.clean(ctx, x) else "--" });
 }
 
 fn hashOf(ctx: *Context, buf: *[crypt.hash_buf_len]u8, pw: []const u8) ![]const u8 {
@@ -701,6 +762,9 @@ pub const new = struct {
         \\    hash goes to Proxmox)
         \\  - full clone of the template, with your SSH key and
         \\    guests.extra_ssh_keys
+        \\  - the clone joins backup.pool, the Proxmox pool a vzdump job
+        \\    backs up, when that is set; --no-backup, --role edge and
+        \\    --role watch leave it out (tag no-backup)
         \\  - a UniFi client record for the VM's MAC (name, Fixed IP)
         \\  - grow the disk, start, wait for cloud-init, and reboot once if
         \\    the first boot's updates ask for it
@@ -729,6 +793,7 @@ pub const new = struct {
         .{ .long = "ssh-jump", .help = "Reach it over SSH through Proxmox only (tag ssh-jump)" },
         .{ .long = "no-dns", .help = "Skip the DNS record on UniFi (the client record is still made)" },
         .{ .long = "no-watch", .help = "Do not enroll with the watchdog (tag no-watch): a quiet test guest" },
+        .{ .long = "no-backup", .help = "Leave it out of backup.pool (tag no-backup): not backed up" },
         .{ .long = "rex", .help = "Set up Rex as 'rex setup' does (default: rex.default)" },
         .{ .long = "no-rex", .help = "Do not set up Rex although rex.default is true" },
     };
@@ -754,18 +819,21 @@ pub const new = struct {
             break :blk @intCast(id);
         } else null;
         const cfg = try ctx.config();
+        const rebuilt = if (role) |r| backup.rebuiltRole(r) else false;
+        const no_backup = args.has("no-backup") or rebuilt;
         var c = try pve.Client.open(ctx);
         defer c.deinit();
         const nm = args.optPos("NAME") orelse try pickName(ctx, &c);
         var op: NewOp = .{
             .c = &c,
             .name = nm,
-            .tags = try std.fmt.allocPrint(ctx.arena, "{s}{s}{s}{s}{s}", .{
+            .tags = try std.fmt.allocPrint(ctx.arena, "{s}{s}{s}{s}{s}{s}", .{
                 tag,
                 if (role != null) ";role-" else "",
                 role orelse "",
                 if (args.has("ssh-jump")) ";" ++ known_hosts.jump_tag else "",
                 if (args.has("no-watch")) ";" ++ watch.no_watch_tag else "",
+                if (no_backup) ";" ++ backup.no_backup_tag else "",
             }),
             .size = size,
             .cores = cores,
@@ -775,6 +843,8 @@ pub const new = struct {
             .want_id = want_id,
             .template_word = args.string("template") orelse cfg.guests.template,
             .no_dns = args.has("no-dns"),
+            .no_backup = no_backup,
+            .no_backup_why = if (args.has("no-backup") or role == null) "--no-backup" else try std.fmt.allocPrint(ctx.arena, "--role {s} (rebuilt from its setup)", .{role.?}),
             .rex = role == null and (args.has("rex") or (cfg.rex.default and !args.has("no-rex"))),
         };
         try exec.run(ctx, &op, .{});
@@ -940,6 +1010,7 @@ pub fn runChecks(ctx: *Context, c: *pve.Client, v: vms.Vm, cfg: Value, no_dns: b
     try out.append(a, try @import("vm_fence.zig").check(ctx, c, v));
     const sv = try @import("snapguard.zig").verifyCheck(ctx, c, try k.clean(ctx, v.name), v.vmid);
     try out.append(a, .{ .name = "snapshots", .status = sv.status, .detail = sv.detail });
+    if (try backup.verifyCheck(ctx, c, v)) |bv| try out.append(a, .{ .name = "backup", .status = bv.status, .detail = bv.detail });
 
     // From the workstation.
     if (address == null or !running) {
@@ -1457,7 +1528,10 @@ pub const verify = struct {
         \\after changes to a guest, or with --all to check the whole lab.
         \\
         \\What is checked:
-        \\  Proxmox       configuration waiting for a restart (warning)
+        \\  Proxmox       configuration waiting for a restart (warning); with
+        \\                backup.pool set, the guest is in the pool and its
+        \\                newest backup (outside it: a warning, unless
+        \\                tagged no-backup)
         \\  guest agent   cloud-init done; hostname and FQDN; the guest user's
         \\                shell, home and files; sudo asks for a password;
         \\                sshd allows no root or password login; terminfo and
@@ -2279,4 +2353,74 @@ test "rebootForUpdates: skipped when not wanted; a request left after the reboot
     try testing.expectEqual(Exit.partial, g.h.run(&root, "probe"));
     try testing.expectEqualStrings("failed|still pending after the reboot (kernel 7.0.0-38-generic)\n", g.h.stdout());
     try testing.expectEqual(@as(usize, 9), g.sent());
+}
+
+/// `vm new hoth --no-dns -n` with backup.pool set: the responses of the
+/// read phase, then the pool and the jobs when `pool` is given.
+fn backupPlan(g: *testkit.Gateway, extra: []const u8, pool: ?[]const u8) !Exit {
+    const B = testkit.Gateway.FakeServer.Behavior;
+    const r = struct {
+        fn body(s: []const u8) B {
+            return .{ .respond = .{ .body = s } };
+        }
+    }.body;
+    const base = [_]B{
+        r("{\"data\":[{\"vmid\":9000,\"name\":\"ubuntu-2604\",\"template\":1,\"status\":\"stopped\",\"maxdisk\":3758096384}]}"),
+        r("{\"data\":{\"tags\":\"artoo-template\",\"cicustom\":\"vendor=local:snippets/artoo-vendor-0123456789ab.yaml\"}}"),
+        r("{\"data\":[{\"volid\":\"local:snippets/artoo-vendor-0123456789ab.yaml\",\"size\":10}]}"),
+        r("{\"data\":[{\"vmid\":9000}]}"),
+        r("{\"offset\":0,\"limit\":200,\"count\":1,\"totalCount\":1,\"data\":[{\"id\":\"S1\",\"internalReference\":\"default\",\"name\":\"Default\"}]}"),
+        r("{\"offset\":0,\"limit\":200,\"count\":0,\"totalCount\":0,\"data\":[]}"),
+        r("{\"meta\":{\"rc\":\"ok\"},\"data\":[]}"),
+        r("{\"offset\":0,\"limit\":200,\"count\":0,\"totalCount\":0,\"data\":[]}"),
+        r(storage.storage_body),
+        r("{\"meta\":{\"rc\":\"ok\"},\"data\":[{\"_id\":\"N0\",\"name\":\"WAN\"},{\"_id\":\"N1\",\"name\":\"Default\",\"ip_subnet\":\"192.168.1.1/24\"}]}"),
+    };
+    const with_pool = base ++ [_]B{ r(backup.pool_body), r(backup.jobs_body) };
+    // Proxmox answers an empty list for a pool it does not have.
+    const without_pool = base ++ [_]B{r("{\"data\":[]}")};
+    try g.init(if (pool == null) &base else if (std.mem.eql(u8, pool.?, "backup")) &with_pool else &without_pool);
+    try backup.backupConfig(g);
+    try g.tmp.dir.createDirPath(testing.io, ".ssh");
+    try g.tmp.dir.writeFile(testing.io, .{ .sub_path = ".ssh/id_ed25519.pub", .data = "ssh-ed25519 AAAAkey me@mac\n" });
+    const root = cli.group("artoo", "t", &.{@import("vm.zig").group});
+    const line = try std.fmt.allocPrint(g.h.arena.allocator(), "vm new hoth --no-dns -n{s}", .{extra});
+    return g.h.run(&root, line);
+}
+
+test "vm new with backup.pool: the plan names the pool and its job" {
+    var g: testkit.Gateway = undefined;
+    defer g.deinit();
+    try testing.expectEqual(Exit.ok, try backupPlan(&g, "", "backup"));
+    try expectHas(g.h.stdout(), &.{"backup         (none) → pool backup (job nightly at 02:30 to nas)\n"});
+}
+
+test "vm new --no-backup: tagged no-backup, the pool not read" {
+    var g: testkit.Gateway = undefined;
+    defer g.deinit();
+    try testing.expectEqual(Exit.ok, try backupPlan(&g, " --no-backup", null));
+    try expectHas(g.h.stdout(), &.{
+        "tags           (none) → artoo;no-backup\n",
+        "--no-backup: not backed up, left out of pool backup (tag no-backup); 'artoo backup add hoth' adds it later.",
+    });
+    try testing.expect(std.mem.find(u8, g.h.stdout(), "pool backup (job") == null);
+}
+
+test "vm new: a backup.pool Proxmox does not have is refused before anything is made" {
+    var g: testkit.Gateway = undefined;
+    defer g.deinit();
+    try testing.expectEqual(Exit.refused, try backupPlan(&g, "", "gone"));
+    try testing.expect(std.mem.find(u8, g.h.stderr(), "no pool 'backup' on Proxmox (backup.pool)") != null);
+}
+
+test "vm new --role edge: rebuilt, so left out of backup.pool (tag no-backup)" {
+    var g: testkit.Gateway = undefined;
+    defer g.deinit();
+    const exit = try backupPlan(&g, " --role edge", null);
+    if (exit != .ok) std.debug.print("stderr:\n{s}\n", .{g.h.stderr()});
+    try testing.expectEqual(Exit.ok, exit);
+    try expectHas(g.h.stdout(), &.{
+        "artoo;role-edge;no-backup\n",
+        "--role edge (rebuilt from its setup): not backed up, left out of pool backup (tag no-backup)",
+    });
 }

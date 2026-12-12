@@ -15,6 +15,8 @@ const pve = @import("../pve/client.zig");
 const cf = @import("../cloudflare/client.zig");
 const ts = @import("../tailscale/client.zig");
 const vms = @import("../pve/vm.zig");
+const bk = @import("../pve/backup.zig");
+const backup = @import("backup.zig");
 const ts_cmd = @import("ts.zig");
 const version = @import("build_options").version;
 
@@ -47,7 +49,9 @@ pub const doctor = struct {
         \\and never prints a secret.
         \\
         \\With --connect it also calls each service with the stored credentials,
-        \\read-only: UniFi (API info), Proxmox (version, and its guest list),
+        \\read-only: UniFi (API info), Proxmox (version, its guest list and,
+        \\with backup.pool set, the pool, its job and the token's right to
+        \\change its members),
         \\Cloudflare (token check and zone lookup) and Tailscale (OAuth token
         \\exchange, the scopes it grants and the tags the client owns; a
         \\missing guest tag warns only when a guest may join the tailnet).
@@ -109,6 +113,10 @@ pub const doctor = struct {
                 ctx.busy("probing Proxmox", .{});
                 pve_ok = try probePve(&r);
             } else try r.add("pve", .not_checked, "{s}", .{if (cfg_ok) "no Proxmox token stored" else "config unusable"});
+            if (pve_ok) if (try backup.configured(ctx)) |pool_id| {
+                ctx.busy("checking the backup pool", .{});
+                try probeBackup(&r, pool_id);
+            };
             if (cfg_ok and have_cf) {
                 ctx.busy("probing Cloudflare", .{});
                 try probeCloudflare(&r);
@@ -270,6 +278,23 @@ fn probePve(r: *Report) !bool {
     };
     try r.add("pve", .ok, "{s}: Proxmox VE {s}", .{ c.base, v.version });
     return true;
+}
+
+/// backup.pool: the pool exists, a job backs it up, and the token may
+/// change its members (Pool.Allocate, which `backup add|rm` need).
+fn probeBackup(r: *Report, pool_id: []const u8) !void {
+    const ctx = r.ctx;
+    const name = "backup pool";
+    var c = pve.Client.open(ctx) catch |err| return probeFailed(r, name, err);
+    defer c.deinit();
+    const p = (bk.pool(&c, pool_id) catch |err| return probeFailed(r, name, err)) orelse
+        return r.add(name, .failed, "no pool '{s}' on Proxmox: create it or change backup.pool", .{pool_id});
+    const jobs = bk.jobsFor(ctx.arena, bk.jobs(&c) catch |err| return probeFailed(r, name, err), pool_id) catch |err| return probeFailed(r, name, err);
+    const allocate = bk.hasPrivilege(&c, try std.fmt.allocPrint(ctx.arena, "/pool/{s}", .{pool_id}), "Pool.Allocate") catch |err| return probeFailed(r, name, err);
+    const members = try std.fmt.allocPrint(ctx.arena, "{f}", .{ui.values.count(p.members.len, "guest")});
+    if (jobs.len == 0) return r.add(name, .warning, "{s}: {s}, but no backup job selects it", .{ pool_id, members });
+    if (!allocate) return r.add(name, .warning, "{s}: {s}, job {s}; the token lacks Pool.Allocate there, so 'backup add|rm' are refused ('vm new' still adds a new guest through the clone)", .{ pool_id, members, jobs[0].id });
+    try r.add(name, .ok, "{s}: {s}, job {s}; the token may add and remove guests", .{ pool_id, members, jobs[0].id });
 }
 
 /// The zone, then the account token's status and expiry.
@@ -695,5 +720,48 @@ test "doctor --connect: Cloudflare zone, then the account token's verify" {
     if (std.mem.find(u8, out, "token active (expires 2027-10-10T00:00:00Z); zone example.com") == null) {
         std.debug.print("--- output:\n{s}\n", .{out});
         return error.TestUnexpectedResult;
+    }
+}
+
+/// `doctor --connect` with backup.pool set; `perms` answers the
+/// token's permissions on the pool.
+fn backupDoctor(f: *@import("../testkit.zig").Gateway, pool: []const u8, jobs: []const u8, perms: []const u8) ![]const u8 {
+    const R = @import("../testkit.zig").Gateway.FakeServer.Route;
+    const r = struct {
+        fn route(match: []const u8, body: []const u8) R {
+            return .{ .match = match, .behavior = .{ .respond = .{ .body = body } } };
+        }
+    }.route;
+    try f.initRoutes(&.{
+        r("/v1/info", "{\"applicationVersion\":\"10.6.106\"}"),
+        r("/version", "{\"data\":{\"version\":\"9.2.21\"}}"),
+        r("GET /api2/json/pools?poolid=backup", pool),
+        r("GET /api2/json/cluster/backup ", jobs),
+        r("GET /api2/json/access/permissions?path=%2Fpool%2Fbackup", perms),
+        r("/zones", "{\"success\":true,\"errors\":[],\"messages\":[],\"result\":[{\"id\":\"Z1\",\"name\":\"example.com\",\"account\":{\"id\":\"A1\"}}],\"result_info\":{\"page\":1,\"per_page\":100,\"count\":1,\"total_count\":1}}"),
+        r("/tokens/verify", "{\"success\":true,\"errors\":[],\"messages\":[],\"result\":{\"id\":\"T1\",\"status\":\"active\"}}"),
+    });
+    try backup.backupConfig(f);
+    _ = f.h.run(&root, "doctor --connect");
+    return f.h.stdout();
+}
+
+test "doctor --connect: backup.pool — the pool, its job and Pool.Allocate" {
+    const allowed = "{\"data\":{\"/pool/backup\":{\"Pool.Allocate\":1,\"Pool.Audit\":1}}}";
+    const audit_only = "{\"data\":{\"/pool/backup\":{\"Pool.Audit\":1}}}";
+    const cases = [_]struct { pool: []const u8, jobs: []const u8, perms: []const u8, want: []const u8 }{
+        .{ .pool = backup.pool_body, .jobs = backup.jobs_body, .perms = allowed, .want = "backup: 3 guests, job nightly; the token may add and remove guests" },
+        .{ .pool = backup.pool_body, .jobs = backup.jobs_body, .perms = audit_only, .want = "the token lacks Pool.Allocate there, so 'backup add|rm' are refused" },
+        .{ .pool = backup.pool_body, .jobs = "{\"data\":[]}", .perms = allowed, .want = "backup: 3 guests, but no backup job selects it" },
+        .{ .pool = "{\"data\":[]}", .jobs = backup.jobs_body, .perms = allowed, .want = "no pool 'backup' on Proxmox: create it or change backup.pool" },
+    };
+    for (cases) |c| {
+        var f: @import("../testkit.zig").Gateway = undefined;
+        defer f.deinit();
+        const out = try backupDoctor(&f, c.pool, c.jobs, c.perms);
+        if (std.mem.find(u8, out, c.want) == null) {
+            std.debug.print("missing: {s}\n--- output:\n{s}\n", .{ c.want, out });
+            return error.TestUnexpectedResult;
+        }
     }
 }
