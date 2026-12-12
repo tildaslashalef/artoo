@@ -177,7 +177,7 @@ Under `/proxy/network/v2/api/site/default/`:
   | snapshots | `VM.Snapshot` (rollback also `VM.Snapshot.Rollback`) |
   | delete a storage volume | `Datastore.Allocate` |
   | read a pool (`GET /pools`) | `Pool.Audit` on `/pool/<id>` (in `PVEAuditor`) |
-  | change a pool's members (`PUT /pools`) | `Pool.Allocate` on `/pool/<id>` (in no role artoo's token holds), and the right to change permissions on each guest added or removed (`check_perm_modify`; from the source: `VM.Allocate` on `/vms/<id>`, unverified live) |
+  | change a pool's members (`PUT /pools`) | `Pool.Allocate` on `/pool/<id>` (in none of the built-in roles of the token; the optional `ArtooPool` role), and the right to change permissions on each guest added or removed (`check_perm_modify`; from the source: `VM.Allocate` on `/vms/<id>`). Verified live on pve-manager 9.3.1: with `ArtooPool` on `/`, the token's `PVEVMAdmin` passes that check for a guest's removal and addition |
   | clone into a pool (`pool`) | the clone's check is `VM.Allocate` on `/vms/<newid>` *or* on `/pool/<pool>`: no `Pool.Allocate` (from `apidoc.js`, unverified live) |
   | backup jobs, guests outside every job | `Sys.Audit` on `/` |
   | backups on a storage | `Datastore.Audit` or `Datastore.AllocateSpace` on `/storage/<id>` |
@@ -256,9 +256,9 @@ Under `/proxy/network/v2/api/site/default/`:
 - **Backups and pools** (`apidoc.js`, pve-manager 9.2.21; SPEC §9.19):
   - `GET /pools?poolid=P` returns the pool with `comment` and `members`:
     `id`, `node`, `type` (`qemu`, `lxc`, `openvz`, `storage`), `vmid`
-    and the resource's other fields. artoo takes an empty answer and a
-    "does not exist" error alike as no such pool (which one Proxmox
-    gives is unverified live).
+    and the resource's other fields. A pool that does not exist answers
+    500 "does not exist" (seen live, pve-manager 9.3.1); artoo also takes
+    an empty answer as no such pool.
   - `PUT /pools` takes `poolid`, `vms` (comma-separated VMIDs),
     `storage`, `delete` (remove the listed members) and `allow-move`
     (take a guest from another pool; artoo never sends it). A guest is
