@@ -33,6 +33,7 @@ const cf = @import("../cloudflare/client.zig");
 const tunnels = @import("../cloudflare/tunnel.zig");
 const activity = @import("../activity.zig");
 const snapguard = @import("snapguard.zig");
+const backup = @import("backup.zig");
 
 const Context = app.Context;
 
@@ -129,6 +130,9 @@ const Report = struct {
     router: ?Checks = null,
     tunnel: ?Tunnel = null,
     services: ?[]const svc.Row = null,
+    /// With backup.pool set: the pool, its jobs, the last run and the
+    /// guests not backed up.
+    backup: ?backup.Report = null,
 };
 
 /// Run `f`, recording a failure (message from ctx.diag) instead of
@@ -287,7 +291,8 @@ pub const status = struct {
     pub const name = "status";
     pub const summary = "Show a one-screen overview of the lab";
     pub const details =
-        \\Shows the Proxmox host with its guests, storage and tasks, the UniFi
+        \\Shows the Proxmox host with its guests, storage, tasks and (with
+        \\backup.pool set) backups, the UniFi
         \\gateway, the edge VM, the subnet router, the tunnel and the services on
         \\one screen: the first thing to run when checking on the lab. It is
         \\read-only.
@@ -309,8 +314,9 @@ pub const status = struct {
 
         const d = try svc.domains(ctx);
 
-        var parts: [5]Part = @splat(.{ .ctx = ctx.* });
-        var tally: activity.Tally = try .init(ctx.arena, ctx.activity, &.{ "pve", "unifi", "edge", "router", "tunnel" });
+        const pool_id = try backup.configured(ctx);
+        var parts: [6]Part = @splat(.{ .ctx = ctx.* });
+        var tally: activity.Tally = try .init(ctx.arena, ctx.activity, if (pool_id != null) &.{ "pve", "unifi", "edge", "router", "tunnel", "backup" } else &.{ "pve", "unifi", "edge", "router", "tunnel" });
         for (&parts, 0..) |*p, i| {
             p.tally = &tally;
             p.index = i;
@@ -323,6 +329,7 @@ pub const status = struct {
         spawn(ctx.io, &group, readEdge, .{ &parts[2], &r, d, &edge_view });
         spawn(ctx.io, &group, readRouter, .{ &parts[3], &r });
         spawn(ctx.io, &group, readTunnel, .{ &parts[4], &r, d });
+        if (pool_id) |id| spawn(ctx.io, &group, readBackup, .{ &parts[5], &r, id });
         try group.await(ctx.io);
 
         var errors: std.ArrayList(SectionError) = .empty;
@@ -463,6 +470,14 @@ fn readTunnel(p: *Part, r: *Report, d: svc.Domains) void {
     r.tunnel = .{ .name = name, .found = true, .status = t.status, .connections = t.connections, .routes = routes };
 }
 
+fn readBackup(p: *Part, r: *Report, pool_id: []const u8) void {
+    const ctx = &p.ctx;
+    defer p.finished();
+    var c = attempt(ctx, &p.errors, "backup", pve.Client.open(ctx)) orelse return;
+    defer c.deinit();
+    r.backup = attempt(ctx, &p.errors, "backup", backup.read(&c, pool_id));
+}
+
 fn unavailable(errors: []const SectionError, section: []const u8) ?[]const u8 {
     for (errors) |e| {
         if (std.mem.eql(u8, e.section, section)) return e.message;
@@ -600,6 +615,12 @@ fn render(ctx: *Context, r: Report, errors: []const SectionError) !void {
         }
     } else try failLine(ctx, unavailable(errors, "tasks") orelse unavailable(errors, "pve") orelse "--");
 
+    // Backups, with backup.pool set.
+    if ((try backup.configured(ctx))) |pool_id| {
+        try sectionTitle(ctx, try std.fmt.allocPrint(a, "Backups (pool {s})", .{try k.clean(ctx, pool_id)}));
+        if (r.backup) |b| try backup.renderSummary(ctx, b) else try failLine(ctx, unavailable(errors, "backup") orelse "--");
+    }
+
     // UniFi.
     try sectionTitle(ctx, "UniFi");
     if (r.gateway) |g| {
@@ -717,33 +738,36 @@ const testkit = @import("../testkit.zig");
 /// task asks first is not fixed.
 const qemu_plain = "{\"data\":[{\"vmid\":100,\"name\":\"web-01\",\"status\":\"stopped\",\"maxmem\":1073741824},{\"vmid\":9000,\"name\":\"ubuntu-2604\",\"status\":\"stopped\",\"template\":1}]}";
 
+/// Proxmox, UniFi and Cloudflare as the first status test reads them.
+const lab_routes = [_]testkit.Gateway.FakeServer.Route{
+    .{ .match = "/nodes/pve/status ", .behavior = .{ .respond = .{ .body = host.status_body } } },
+    .{ .match = "/api2/json/version ", .behavior = .{ .respond = .{ .body = host.version_body } } },
+    .{ .match = "/nodes/pve/qemu ", .behavior = .{ .respond = .{ .body = qemu_plain } } },
+    .{ .match = "/nodes/pve/storage ", .behavior = .{ .respond = .{ .body = storage.storage_body } } },
+    .{ .match = "/qemu/100/snapshot ", .behavior = .{ .respond = .{ .body = "{\"data\":[{\"name\":\"current\"}]}" } } },
+    .{ .match = "/tasks?limit=100", .behavior = .{ .respond = .{ .body = "{\"data\":[]}" } } },
+    .{ .match = "errors=1", .behavior = .{ .respond = .{ .status = 500, .body = "{\"data\":null}", .reason = "boom" } } },
+    .{ .match = "/v1/info ", .behavior = .{ .respond = .{ .body = "{\"applicationVersion\":\"10.6.106\"}" } } },
+    .{ .match = "/v1/sites?", .behavior = .{ .respond = .{ .body = "{\"offset\":0,\"limit\":200,\"count\":1,\"totalCount\":1,\"data\":[{\"id\":\"S1\",\"internalReference\":\"default\",\"name\":\"Default\"}]}" } } },
+    .{ .match = "/devices?", .behavior = .{ .respond = .{ .body = "{\"offset\":0,\"limit\":200,\"count\":1,\"totalCount\":1,\"data\":[{\"name\":\"Beacon\",\"state\":\"ONLINE\"}]}" } } },
+    .{ .match = "/clients?", .behavior = .{ .respond = .{ .body = "{\"offset\":0,\"limit\":1,\"count\":1,\"totalCount\":7,\"data\":[{}]}" } } },
+    .{ .match = "/wans?", .behavior = .{ .respond = .{ .body = wan.fixture_wans } } },
+    .{ .match = "/wan/load-balancing/status ", .behavior = .{ .respond = .{ .body = wan.fixture_load } } },
+    // The active WAN is offline: a failed check.
+    .{ .match = "/stat/device ", .behavior = .{ .respond = .{ .body = wan_offline } } },
+    .{ .match = "/stat/health ", .behavior = .{ .respond = .{ .body = wan.fixture_health } } },
+    .{ .match = "/system-log/all ", .behavior = .{ .respond = .{ .body = no_events } } },
+    .{ .match = "/dns/policies?", .behavior = .{ .respond = .{ .body = "{\"offset\":0,\"limit\":200,\"count\":1,\"totalCount\":1,\"data\":[{\"type\":\"A_RECORD\",\"id\":\"R1\",\"enabled\":true,\"domain\":\"old-01.lab.example.com\",\"ipv4Address\":\"192.168.1.201\"}]}" } } },
+    // No edge or router VM, no tunnel.
+    .{ .match = "/nodes/pve/qemu ", .behavior = .{ .respond = .{ .body = qemu_plain } } },
+    .{ .match = "/nodes/pve/qemu ", .behavior = .{ .respond = .{ .body = qemu_plain } } },
+    .{ .match = "/zones?", .behavior = .{ .respond = .{ .body = @import("cf_tunnel.zig").zones_body } } },
+    .{ .match = "/cfd_tunnel?", .behavior = .{ .respond = .{ .body = "{\"success\":true,\"errors\":[],\"result\":[],\"result_info\":{\"page\":1,\"per_page\":100,\"count\":0,\"total_count\":0}}" } } },
+};
+
 test "status: Proxmox and UniFi sections; a failed section exits 8" {
     var g: testkit.Gateway = undefined;
-    try g.initRoutes(&.{
-        .{ .match = "/nodes/pve/status ", .behavior = .{ .respond = .{ .body = host.status_body } } },
-        .{ .match = "/api2/json/version ", .behavior = .{ .respond = .{ .body = host.version_body } } },
-        .{ .match = "/nodes/pve/qemu ", .behavior = .{ .respond = .{ .body = qemu_plain } } },
-        .{ .match = "/nodes/pve/storage ", .behavior = .{ .respond = .{ .body = storage.storage_body } } },
-        .{ .match = "/qemu/100/snapshot ", .behavior = .{ .respond = .{ .body = "{\"data\":[{\"name\":\"current\"}]}" } } },
-        .{ .match = "/tasks?limit=100", .behavior = .{ .respond = .{ .body = "{\"data\":[]}" } } },
-        .{ .match = "errors=1", .behavior = .{ .respond = .{ .status = 500, .body = "{\"data\":null}", .reason = "boom" } } },
-        .{ .match = "/v1/info ", .behavior = .{ .respond = .{ .body = "{\"applicationVersion\":\"10.6.106\"}" } } },
-        .{ .match = "/v1/sites?", .behavior = .{ .respond = .{ .body = "{\"offset\":0,\"limit\":200,\"count\":1,\"totalCount\":1,\"data\":[{\"id\":\"S1\",\"internalReference\":\"default\",\"name\":\"Default\"}]}" } } },
-        .{ .match = "/devices?", .behavior = .{ .respond = .{ .body = "{\"offset\":0,\"limit\":200,\"count\":1,\"totalCount\":1,\"data\":[{\"name\":\"Beacon\",\"state\":\"ONLINE\"}]}" } } },
-        .{ .match = "/clients?", .behavior = .{ .respond = .{ .body = "{\"offset\":0,\"limit\":1,\"count\":1,\"totalCount\":7,\"data\":[{}]}" } } },
-        .{ .match = "/wans?", .behavior = .{ .respond = .{ .body = wan.fixture_wans } } },
-        .{ .match = "/wan/load-balancing/status ", .behavior = .{ .respond = .{ .body = wan.fixture_load } } },
-        // The active WAN is offline: a failed check.
-        .{ .match = "/stat/device ", .behavior = .{ .respond = .{ .body = wan_offline } } },
-        .{ .match = "/stat/health ", .behavior = .{ .respond = .{ .body = wan.fixture_health } } },
-        .{ .match = "/system-log/all ", .behavior = .{ .respond = .{ .body = no_events } } },
-        .{ .match = "/dns/policies?", .behavior = .{ .respond = .{ .body = "{\"offset\":0,\"limit\":200,\"count\":1,\"totalCount\":1,\"data\":[{\"type\":\"A_RECORD\",\"id\":\"R1\",\"enabled\":true,\"domain\":\"old-01.lab.example.com\",\"ipv4Address\":\"192.168.1.201\"}]}" } } },
-        // No edge or router VM, no tunnel.
-        .{ .match = "/nodes/pve/qemu ", .behavior = .{ .respond = .{ .body = qemu_plain } } },
-        .{ .match = "/nodes/pve/qemu ", .behavior = .{ .respond = .{ .body = qemu_plain } } },
-        .{ .match = "/zones?", .behavior = .{ .respond = .{ .body = @import("cf_tunnel.zig").zones_body } } },
-        .{ .match = "/cfd_tunnel?", .behavior = .{ .respond = .{ .body = "{\"success\":true,\"errors\":[],\"result\":[],\"result_info\":{\"page\":1,\"per_page\":100,\"count\":0,\"total_count\":0}}" } } },
-    });
+    try g.initRoutes(&lab_routes);
     defer g.deinit();
     const root = cli.group("artoo", "t", &.{command});
     try testing.expectEqual(testkit.Exit.partial, g.h.run(&root, "status"));
@@ -880,4 +904,34 @@ test "status: the whole lab — edge drops first, no router, tunnel and service 
         }
     }
     try testing.expect(std.mem.find(u8, g.h.stderr(), "check") != null);
+}
+
+test "status: with backup.pool, a Backups section read by its own task" {
+    var g: testkit.Gateway = undefined;
+    const backup_routes = [_]testkit.Gateway.FakeServer.Route{
+        .{ .match = "GET /api2/json/pools?poolid=backup", .behavior = .{ .respond = .{ .body = backup.pool_body } } },
+        .{ .match = "GET /api2/json/cluster/backup ", .behavior = .{ .respond = .{ .body = backup.jobs_body } } },
+        .{ .match = "/nodes/pve/qemu ", .behavior = .{ .respond = .{ .body = qemu_plain } } },
+        .{ .match = "storage/nas/content?content=backup ", .behavior = .{ .respond = .{ .body = backup.content_body } } },
+        .{ .match = "not-backed-up", .behavior = .{ .respond = .{ .body = "{\"data\":[]}" } } },
+        .{ .match = "typefilter=vzdump", .behavior = .{ .respond = .{ .body = "{\"data\":[]}" } } },
+    };
+    try g.initRoutes(&(lab_routes ++ backup_routes));
+    defer g.deinit();
+    try backup.backupConfig(&g);
+    const root = cli.group("artoo", "t", &.{command});
+    try testing.expectEqual(testkit.Exit.partial, g.h.run(&root, "status"));
+    try testing.expectEqual(@as(usize, 0), g.srv.unused());
+    const out = g.h.stdout();
+    for ([_][]const u8{
+        "Backups (pool backup)\n",
+        "  job nightly: 02:30 to nas",
+        "  no vzdump run yet\n",
+        "  3 guests in the pool, 1 up to date",
+    }) |line| {
+        if (std.mem.find(u8, out, line) == null) {
+            std.debug.print("missing: {s}\n--- output:\n{s}\n", .{ line, out });
+            return error.TestUnexpectedResult;
+        }
+    }
 }

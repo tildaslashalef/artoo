@@ -12,6 +12,7 @@ pub const root = cli.group("artoo", "Home-lab CLI for a Proxmox VE host, a UniFi
     @import("ts.zig").group,
     @import("host.zig").group,
     @import("storage.zig").group,
+    @import("backup.zig").group,
     @import("task.zig").group,
     @import("vm.zig").group,
     @import("image.zig").group,
@@ -67,6 +68,8 @@ test {
     _ = @import("../watch/history.zig");
     _ = @import("../pve/rrd.zig");
     _ = @import("storage.zig");
+    _ = @import("backup.zig");
+    _ = @import("../pve/backup.zig");
     _ = @import("task.zig");
     _ = @import("vm.zig");
     _ = @import("vm_life.zig");

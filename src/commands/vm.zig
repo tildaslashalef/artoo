@@ -7,6 +7,8 @@ const cli = @import("../cli.zig");
 const ui = @import("../ui.zig");
 const pve = @import("../pve/client.zig");
 const vms = @import("../pve/vm.zig");
+const bk = @import("../pve/backup.zig");
+const backup = @import("backup.zig");
 const k = @import("node.zig");
 const template = @import("template.zig");
 const vm_new = @import("vm_new.zig");
@@ -25,7 +27,8 @@ pub const ls = struct {
         \\Read-only. One row per VM on the configured node: VMID, name, machine
         \\name (artoo guests only), role, state, CPU, memory as the host sees it
         \\(cache included; 'artoo status' and 'vm show' have the guest's own use),
-        \\uptime and tags.
+        \\uptime and tags; with backup.pool set, whether the guest is in it
+        \\(BACKUP: yes, no, or off for a guest tagged no-backup).
         \\Templates are left out unless --all is given.
         \\
         \\'artoo vm show VM' has the details of one VM.
@@ -47,7 +50,25 @@ pub const ls = struct {
             if (args.string("name")) |g| if (!vms.globMatch(g, v.name)) continue;
             try shown.append(ctx.arena, v);
         }
-        if (ctx.json()) return ui.json.envelope(ctx.out, .pve, shown.items, .{ .collected_at = ctx.ui.now, .node = c.node, .cpu_unit = "fraction of the VM's vCPUs" });
+        const pool_id = try backup.configured(ctx);
+        // The guest list stands without the pool: a failed read is a note.
+        var pool_unread: ?[]const u8 = null;
+        const pool: ?bk.Pool = if (pool_id) |id| bk.pool(&c, id) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            else => blk: {
+                pool_unread = try k.clean(ctx, ctx.diag orelse @errorName(err));
+                ctx.diag = null;
+                break :blk null;
+            },
+        } else null;
+        if (ctx.json()) {
+            if (pool_id) |id| {
+                var members: std.ArrayList(u32) = .empty;
+                if (pool) |p| for (p.members) |m| try members.append(ctx.arena, m.vmid);
+                return ui.json.envelope(ctx.out, .pve, shown.items, .{ .collected_at = ctx.ui.now, .node = c.node, .cpu_unit = "fraction of the VM's vCPUs", .backup_pool = id, .backup_members = if (pool != null) members.items else null });
+            }
+            return ui.json.envelope(ctx.out, .pve, shown.items, .{ .collected_at = ctx.ui.now, .node = c.node, .cpu_unit = "fraction of the VM's vCPUs" });
+        }
         try k.header(ctx, &c);
         if (shown.items.len == 0) {
             try ctx.out.print("{s}No VMs.{s}\n", .{ ctx.ui.palette.on(.muted), ctx.ui.palette.off(.muted) });
@@ -76,6 +97,33 @@ pub const ls = struct {
                 .{ .text = "--", .role = .muted };
             std.mem.rotate(ui.table.Cell, cells[2..], 6);
             row.* = cells;
+            if (pool_id != null) {
+                // BACKUP before TAGS.
+                const wide = try ctx.arena.alloc(ui.table.Cell, 10);
+                @memcpy(wide[0..8], cells[0..8]);
+                wide[8] = backupCell(pool, v);
+                wide[9] = cells[8];
+                row.* = wide;
+            }
+        }
+        if (pool_id) |id| {
+            try ui.table.render(ctx.out, &ctx.ui, ctx.arena, &.{
+                .{ .title = "VMID", .alignment = .right, .truncate = false },
+                .{ .title = "NAME", .truncate = false },
+                .{ .title = "HOST", .truncate = false },
+                .{ .title = "ROLE" },
+                .{ .title = "STATUS" },
+                .{ .title = "CPU", .alignment = .right, .drop = 1 },
+                .{ .title = "HOST MEM", .drop = 1 },
+                .{ .title = "UPTIME", .alignment = .right, .drop = 2 },
+                .{ .title = "BACKUP", .drop = 2 },
+                .{ .title = "TAGS", .drop = 3 },
+            }, rows);
+            if (pool_unread) |why|
+                try ctx.out.print("{s}{s} Backup pool '{s}' not read: {s}{s}\n", .{ ctx.ui.palette.on(.warn), ctx.ui.glyphs.warn, try k.clean(ctx, id), why, ctx.ui.palette.off(.warn) })
+            else if (pool == null)
+                try ctx.out.print("{s}{s} No pool '{s}' on Proxmox (backup.pool): nothing is backed up through it.{s}\n", .{ ctx.ui.palette.on(.warn), ctx.ui.glyphs.warn, try k.clean(ctx, id), ctx.ui.palette.off(.warn) });
+            return;
         }
         try ui.table.render(ctx.out, &ctx.ui, ctx.arena, &.{
             .{ .title = "VMID", .alignment = .right, .truncate = false },
@@ -93,6 +141,15 @@ pub const ls = struct {
         }, rows);
     }
 };
+
+/// In the backup pool: `yes`; tagged no-backup: `off`; else `no`, a
+/// warning for a guest artoo expects there.
+fn backupCell(pool: ?bk.Pool, v: vms.Vm) ui.table.Cell {
+    const p = pool orelse return .{ .text = "--", .role = .muted };
+    if (p.has(v.vmid)) return .{ .text = "yes", .role = .ok };
+    if (backup.leftOut(v.tags)) return .{ .text = "off", .role = .muted };
+    return .{ .text = "no", .role = if (backup.expected(v)) .warn else .muted };
+}
 
 /// `artoo;role-edge` → `edge`.
 pub fn roleOf(tags: []const u8) ?[]const u8 {
@@ -121,6 +178,11 @@ pub const Detail = struct {
     /// What a running guest uses; null when stopped or
     /// unknown.
     guest_mem: ?vms.GuestMem = null,
+    /// With backup.pool set: the pool, its jobs and the guest's newest
+    /// backup; null otherwise or when it could not be read
+    /// (`backup_note`).
+    backup: ?backup.GuestBackup = null,
+    backup_note: ?[]const u8 = null,
 };
 
 pub fn detail(c: *pve.Client, word: []const u8) !Detail {
@@ -150,6 +212,16 @@ pub fn detail(c: *pve.Client, word: []const u8) !Detail {
         };
     }
     if (v.running()) d.guest_mem = try vms.guestMem(c, v.vmid, d.addresses != null);
+    if (try backup.configured(ctx)) |pool_id| {
+        d.backup = backup.forGuest(c, pool_id, v) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            else => blk: {
+                d.backup_note = try std.fmt.allocPrint(ctx.arena, "not read: {s}", .{ctx.diag orelse @errorName(err)});
+                ctx.diag = null;
+                break :blk null;
+            },
+        };
+    }
     return d;
 }
 
@@ -174,7 +246,9 @@ pub const show = struct {
         \\Read-only. The VM's state, tags and boot settings; CPU, memory (what
         \\the guest uses, when it runs) and disk; its network, the addresses
         \\its guest agent reports and its fence; cloud-init settings; its
-        \\snapshots. Changes still waiting for a restart are marked.
+        \\snapshots. Changes still waiting for a restart are marked. With
+        \\backup.pool set, whether the guest is backed up and its newest
+        \\backup.
         \\
         \\'artoo vm config VM' lists every configuration key; 'artoo vm verify
         \\VM' checks that a guest is ready.
@@ -262,6 +336,9 @@ fn render(ctx: *Context, d: Detail) !void {
         });
     }
     if (pve.flag(d.config, "protection")) try general.append(a, .{ .key = "Protection", .value = "on: Proxmox refuses to destroy it" });
+    if (d.backup) |b| {
+        try general.append(a, try backup.showText(ctx, b));
+    } else if (d.backup_note) |n| try general.append(a, .{ .key = "Backup", .value = try k.clean(ctx, n), .role = .muted });
 
     const cores = pve.int(d.config, "cores") orelse 1;
     const sockets = pve.int(d.config, "sockets") orelse 1;
