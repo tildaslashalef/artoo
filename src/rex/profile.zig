@@ -52,6 +52,20 @@ pub const Merge = enum {
     }
 };
 
+/// The agent a guest file belongs to: written only when that agent is on
+/// the guest user's PATH. Files under `~/.agents` belong to none.
+pub const Agent = enum {
+    claude,
+    agy,
+
+    /// The agent owning home-relative `target`, if any.
+    pub fn of(target: []const u8) ?Agent {
+        if (std.mem.startsWith(u8, target, ".claude/")) return .claude;
+        if (std.mem.startsWith(u8, target, ".gemini/")) return .agy;
+        return null;
+    }
+};
+
 /// One guest file from the profile.
 pub const Entry = struct {
     /// Profile-relative path ("skills/demo/SKILL.md").
@@ -61,8 +75,11 @@ pub const Entry = struct {
     content: []const u8,
     exec: bool = false,
     merge: ?Merge = null,
-    /// Written only when `agy` is on the guest user's PATH.
-    agy_only: bool = false,
+
+    /// The agent this file is for (null: every guest gets it).
+    pub fn agent(e: Entry) ?Agent {
+        return Agent.of(e.target);
+    }
 
     pub fn mode(e: Entry) []const u8 {
         return if (e.exec) "0755" else "0644";
@@ -81,14 +98,15 @@ pub const Profile = struct {
 
 // ---------------------------------------------------------------- load
 
-/// `agents.profile` from the config, loaded; null when it is empty.
-/// The profile writes under `~/.claude` (Rex then detects Claude there).
+/// The profile writes under `~/.claude` when Claude is on the guest's
+/// PATH (Rex then detects Claude there).
 pub fn writesClaude(p: ?Profile) bool {
     const prof = p orelse return false;
     for (prof.entries) |e| if (std.mem.startsWith(u8, e.target, ".claude/")) return true;
     return false;
 }
 
+/// `agents.profile` from the config, loaded; null when it is empty.
 pub fn loadConfigured(ctx: *Context) !?Profile {
     const cfg = try ctx.config();
     if (cfg.agents.profile.len == 0) return null;
@@ -260,19 +278,19 @@ const Builder = struct {
                 if (v != .object) return b.refuse(path, "not a JSON object", .{});
                 var e2 = base;
                 e2.exec = false;
-                try b.put(e2, ".agents/tiers.json", false);
+                try b.put(e2, ".agents/tiers.json");
             },
             .rules => {
-                try b.put(base, ".claude/CLAUDE.md", false);
-                try b.put(base, ".gemini/config/AGENTS.md", true);
+                try b.put(base, ".claude/CLAUDE.md");
+                try b.put(base, ".gemini/config/AGENTS.md");
             },
             .skill => |rest| {
-                try b.put(base, try std.fmt.allocPrint(a, ".agents/skills/{s}", .{rest}), false);
-                try b.put(base, try std.fmt.allocPrint(a, ".claude/skills/{s}", .{rest}), false);
-                try b.put(base, try std.fmt.allocPrint(a, ".gemini/config/skills/{s}", .{rest}), true);
+                try b.put(base, try std.fmt.allocPrint(a, ".agents/skills/{s}", .{rest}));
+                try b.put(base, try std.fmt.allocPrint(a, ".claude/skills/{s}", .{rest}));
+                try b.put(base, try std.fmt.allocPrint(a, ".gemini/config/skills/{s}", .{rest}));
             },
-            .claude => |rest| try b.put(base, try std.fmt.allocPrint(a, ".claude/{s}", .{rest}), false),
-            .agy => |rest| try b.put(base, try std.fmt.allocPrint(a, ".gemini/config/{s}", .{rest}), false),
+            .claude => |rest| try b.put(base, try std.fmt.allocPrint(a, ".claude/{s}", .{rest})),
+            .agy => |rest| try b.put(base, try std.fmt.allocPrint(a, ".gemini/config/{s}", .{rest})),
             .merge => |mg| {
                 const v = std.json.parseFromSliceLeaky(Value, a, content, .{ .parse_numbers = false }) catch
                     return b.refuse(path, "not valid JSON", .{});
@@ -285,19 +303,18 @@ const Builder = struct {
                 var e2 = base;
                 e2.merge = mg;
                 e2.exec = false;
-                try b.put(e2, mg.target(), false);
+                try b.put(e2, mg.target());
             },
         }
     }
 
     /// Two profile files that land on one guest path refuse the profile
     /// (the run would never settle: each write undoes the other).
-    fn put(b: *Builder, base: Entry, target: []const u8, agy_only: bool) !void {
+    fn put(b: *Builder, base: Entry, target: []const u8) !void {
         for (b.entries.items) |other| if (std.mem.eql(u8, other.target, target))
             return b.ctx.fail(error.Refused, "agents.profile: {s} and {s} both become ~/{s}; keep one", .{ try ui.text.sanitize(b.ctx.arena, other.source, .line), try ui.text.sanitize(b.ctx.arena, base.source, .line), target });
         var e = base;
         e.target = target;
-        e.agy_only = agy_only;
         try b.entries.append(b.ctx.arena, e);
     }
 };
@@ -343,6 +360,14 @@ pub const Guest = struct {
     fish: ?[]const u8 = null,
     /// Names of the private keys in `~/.ssh` (never their contents).
     ssh_keys: []const []const u8 = &.{},
+
+    /// The agent is on the guest user's PATH.
+    pub fn has(g: Guest, ag: Agent) bool {
+        return switch (ag) {
+            .claude => g.claude,
+            .agy => g.agy,
+        };
+    }
 
     pub fn mergedContent(g: Guest, m: Merge) ?[]const u8 {
         return switch (m) {
@@ -715,10 +740,12 @@ pub fn plan(a: Allocator, profile: ?Profile, g: Guest, kind: Kind, force: bool) 
     if (profile) |p| for (p.entries) |e| {
         const key = try tilde(a, e.target);
         try in_profile.put(a, key, {});
-        if (e.agy_only and !g.agy) {
+        // A file for an agent the guest does not have is neither written
+        // nor reported behind; what artoo once wrote stays recorded.
+        if (e.agent()) |ag| if (!g.has(ag)) {
             if (g.manifest.get(key)) |h| try manifest.put(a, key, h);
             continue;
-        }
+        };
         if (e.merge) |m| {
             const k: ?Kind = if (m == .claude_settings) kind else null;
             if (m == .claude_settings) claude_done = true;
@@ -1070,20 +1097,20 @@ test "load: maps the layout, keeps the executable bit, ignores the rest and skip
 
     const p = try load(&ctx, try tmpPath(a, &t));
     var targets: std.ArrayList(u8) = .empty;
-    for (p.entries) |e| try targets.print(a, "{s} {s}{s}{s}\n", .{ e.mode(), e.target, if (e.agy_only) " agy" else "", if (e.merge != null) " merge" else "" });
+    for (p.entries) |e| try targets.print(a, "{s} {s}{s}{s}{s}\n", .{ e.mode(), e.target, if (e.agent() != null) " " else "", if (e.agent()) |ag| @tagName(ag) else "", if (e.merge != null) " merge" else "" });
     try testing.expectEqualStrings(
         \\0644 .agents/skills/demo/SKILL.md
         \\0755 .agents/skills/demo/scripts/run.sh
         \\0644 .agents/tiers.json
-        \\0644 .claude/CLAUDE.md
-        \\0644 .claude/agents/helper.md
-        \\0644 .claude/settings.json merge
-        \\0644 .claude/skills/demo/SKILL.md
-        \\0755 .claude/skills/demo/scripts/run.sh
-        \\0644 .gemini/antigravity-cli/settings.json merge
+        \\0644 .claude/CLAUDE.md claude
+        \\0644 .claude/agents/helper.md claude
+        \\0644 .claude/settings.json claude merge
+        \\0644 .claude/skills/demo/SKILL.md claude
+        \\0755 .claude/skills/demo/scripts/run.sh claude
+        \\0644 .gemini/antigravity-cli/settings.json agy merge
         \\0644 .gemini/config/AGENTS.md agy
-        \\0644 .gemini/config/extra.md
-        \\0644 .gemini/config/hooks.json merge
+        \\0644 .gemini/config/extra.md agy
+        \\0644 .gemini/config/hooks.json agy merge
         \\0644 .gemini/config/skills/demo/SKILL.md agy
         \\0755 .gemini/config/skills/demo/scripts/run.sh agy
         \\
@@ -1304,7 +1331,7 @@ fn testProfile(a: Allocator) !Profile {
         .{ .source = "skills/demo/SKILL.md", .target = ".claude/skills/demo/SKILL.md", .content = "skill\n" },
         .{ .source = "skills/demo/run.sh", .target = ".claude/skills/demo/run.sh", .content = "#!/bin/sh\n", .exec = true },
         .{ .source = "claude/agents/a.md", .target = ".claude/agents/a.md", .content = "agent a\n" },
-        .{ .source = "rules/AGENTS.md", .target = ".gemini/config/AGENTS.md", .content = "rules v2\n", .agy_only = true },
+        .{ .source = "rules/AGENTS.md", .target = ".gemini/config/AGENTS.md", .content = "rules v2\n" },
     });
     return .{ .dir = "/tmp/profile", .entries = list.items, .files = 5, .bytes = 0 };
 }
@@ -1494,6 +1521,35 @@ test "checksFrom: no profile; drift; unrestricted on a guest not sandboxed" {
     g.claude_settings = null;
     const agy = try checksFrom(a, null, g, .none);
     try testing.expectEqualStrings("trusted-reach (not fenced), but agy runs with --dangerously-skip-permissions ('artoo rex setup' restricts it)", agy[1].detail);
+}
+
+test "plan and checksFrom: files for an agent the guest lacks are neither written nor behind" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var list: std.ArrayList(Entry) = .empty;
+    try list.appendSlice(a, (try testProfile(a)).entries);
+    try list.append(a, .{ .source = "tiers.json", .target = ".agents/tiers.json", .content = "{}\n" });
+    const prof: Profile = .{ .dir = "/tmp/profile", .entries = list.items, .files = 6, .bytes = 0 };
+    // Neither Claude nor agy: only the shared ~/.agents file counts.
+    var g: Guest = .{ .home = "/home/hoth" };
+    try g.manifest.put(a, "~/.claude/CLAUDE.md", try sha256Hex(a, "rules v1\n"));
+    try g.hashes.put(a, ".agents/tiers.json", try sha256Hex(a, "{}\n"));
+    const p = try plan(a, prof, g, .sandboxed, false);
+    try testing.expectEqual(@as(usize, 1), p.current);
+    try testing.expectEqual(@as(usize, 0), p.left_alone.len);
+    try testing.expectEqual(@as(usize, 0), p.dropped.len);
+    for (p.writes) |w| try testing.expect(w.source == .manifest);
+    // What artoo once wrote under ~/.claude stays recorded.
+    const m = try std.json.parseFromSliceLeaky(Value, a, p.writes[0].content, .{});
+    try testing.expect(m.object.get("files").?.object.get("~/.claude/CLAUDE.md") != null);
+    const rows = try checksFrom(a, prof, g, .none);
+    try testing.expectEqual(ui.style.Status.ok, rows[0].status);
+    try testing.expectEqualStrings("1 files current", rows[0].detail);
+    // Claude installed: its files are behind; agy's still are not.
+    g.claude = true;
+    const behind = try checksFrom(a, prof, g, .none);
+    try testing.expectEqualStrings("1 of 6 files current; behind the profile: ~/.claude/CLAUDE.md, ~/.claude/settings.json, ~/.claude/skills/demo/SKILL.md, ~/.claude/skills/demo/run.sh, ~/.claude/agents/a.md ('artoo rex setup')", behind[0].detail);
 }
 
 test "parseProbe: base64 fields, hashes in order, private key names" {

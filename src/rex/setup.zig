@@ -115,6 +115,7 @@ const probe_user =
     \\  echo "skill $(/usr/bin/rex --autostart=false skill status --json 2>/dev/null | b)"
     \\  ;;
     \\esac
+    \\echo "claude $(command -v claude 2>/dev/null)"
     \\echo "agy $(command -v agy 2>/dev/null)"
     \\echo "agy_skill $(f "$HOME/.gemini/config/skills/rex/SKILL.md")"
     \\echo "agy_hook $(f "$HOME/.config/artoo/agy-rex-hook")"
@@ -149,6 +150,8 @@ pub const State = struct {
     /// `rex skill status --json`'s harnesses; null: not read.
     harnesses: ?[]const Harness = null,
     /// `agy` on the user's PATH, or empty.
+    /// `command -v claude` as the guest user ("" when absent).
+    claude: []const u8 = "",
     agy: []const u8 = "",
     agy_skill: []const u8 = "-",
     agy_hook: []const u8 = "-",
@@ -237,6 +240,7 @@ pub fn parseState(a: Allocator, out: []const u8) !State {
             }
         }
         if (std.mem.eql(u8, key, "skill")) st.harnesses = if (decoded(a, val)) |j| try parseHarnesses(a, j) else null;
+        if (std.mem.eql(u8, key, "claude")) st.claude = val;
         if (std.mem.eql(u8, key, "agy")) st.agy = val;
         if (std.mem.eql(u8, key, "agy_skill")) st.agy_skill = val;
         if (std.mem.eql(u8, key, "agy_hook")) st.agy_hook = val;
@@ -417,10 +421,10 @@ pub fn judge(a: Allocator, g: *Guest) !void {
     } else if (st.harnesses) |hs| {
         var ids: std.ArrayList([]const u8) = .empty;
         var stale: std.ArrayList([]const u8) = .empty;
-        // The profile creates ~/.claude when the guest has none yet, and
-        // Rex detects Claude by it: name Claude now, or its skill and hook
-        // wait for the next run.
-        const claude_soon = profile.writesClaude(g.agent_profile);
+        // With Claude on the PATH, the profile creates ~/.claude when the
+        // guest has none yet, and Rex detects Claude by it: name Claude
+        // now, or its skill and hook wait for the next run.
+        const claude_soon = st.claude.len > 0 and profile.writesClaude(g.agent_profile);
         for (hs) |h| {
             const detected = h.detected or (claude_soon and std.mem.eql(u8, h.id, "claude"));
             if (!detected or !validAgent(h.id)) continue;
@@ -862,6 +866,7 @@ pub const Fixture = struct {
     linger: bool = true,
     terminfo: ?[]const u8 = "{\"conclusion\":\"Ready: xterm-rex is installed\"}",
     skill: ?[]const u8 = "{\"harnesses\":[{\"id\":\"claude\",\"detected\":true,\"session_naming\":true,\"items\":[{\"kind\":\"skill\",\"state\":\"current\"},{\"kind\":\"hook\",\"state\":\"current\"}]},{\"id\":\"codex\",\"detected\":false,\"session_naming\":true,\"items\":[{\"kind\":\"skill\",\"state\":\"missing\"}]}]}",
+    claude: []const u8 = "",
     agy: []const u8 = "",
     agy_files: bool = false,
     hooks: ?[]const u8 = null,
@@ -885,7 +890,7 @@ pub const Fixture = struct {
         });
         if (f.terminfo) |t| try o.print(a, "terminfo {s}\n", .{try b64(a, t)});
         if (f.skill) |s| try o.print(a, "skill {s}\n", .{try b64(a, s)});
-        try o.print(a, "agy {s}\n", .{f.agy});
+        try o.print(a, "claude {s}\nagy {s}\n", .{ f.claude, f.agy });
         if (f.agy_files) {
             try o.print(a, "agy_skill {s}\nagy_hook {s}\nagy_hook_mode 755\n", .{ try sha256Hex(a, agy.skill_stub), try sha256Hex(a, agy.hook_script) });
         } else try o.appendSlice(a, "agy_skill -\nagy_hook -\nagy_hook_mode \n");
@@ -964,11 +969,11 @@ test "judge: Rex installed by hand with Ubuntu's pin, Perl's rex, linger off, sk
     try testing.expectEqualStrings("agent skill (no agent detected), agy bridge (no agy on the PATH)", try skippedText(a, &none));
 }
 
-test "judge: a profile that writes ~/.claude names Claude before Rex can detect it" {
+test "judge: a profile that writes ~/.claude names Claude before Rex can detect it, when Claude is on the PATH" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const f: Fixture = .{ .a = a, .skill = "{\"harnesses\":[{\"id\":\"claude\",\"detected\":false,\"items\":[{\"kind\":\"skill\",\"state\":\"missing\"},{\"kind\":\"hook\",\"state\":\"missing\"}]},{\"id\":\"pi\",\"detected\":false,\"items\":[{\"kind\":\"skill\",\"state\":\"missing\"}]}]}" };
+    const f: Fixture = .{ .a = a, .claude = "/home/artoo/.local/bin/claude", .skill = "{\"harnesses\":[{\"id\":\"claude\",\"detected\":false,\"items\":[{\"kind\":\"skill\",\"state\":\"missing\"},{\"kind\":\"hook\",\"state\":\"missing\"}]},{\"id\":\"pi\",\"detected\":false,\"items\":[{\"kind\":\"skill\",\"state\":\"missing\"}]}]}" };
     const entries = [_]profile.Entry{.{ .source = "rules/AGENTS.md", .target = ".claude/CLAUDE.md", .content = "x" }};
     var g: Guest = .{ .vm = test_vm, .user = "artoo", .channel = "stable", .state = try parseState(a, try f.out()), .agent_profile = .{ .dir = "/p", .entries = &entries, .files = 1, .bytes = 1 } };
     try judge(a, &g);
@@ -976,6 +981,12 @@ test "judge: a profile that writes ~/.claude names Claude before Rex can detect 
     // Without a profile, nothing is detected and nothing is named.
     const none = try judged(a, f, "artoo;rex");
     try testing.expect(none.has(.skill) == null);
+    // Without Claude, the profile writes nothing under ~/.claude.
+    var f2 = f;
+    f2.claude = "";
+    var g2: Guest = .{ .vm = test_vm, .user = "artoo", .channel = "stable", .state = try parseState(a, try f2.out()), .agent_profile = g.agent_profile };
+    try judge(a, &g2);
+    try testing.expect(g2.has(.skill) == null);
 }
 
 test "judge: the agy bridge when agy is on the PATH; steps aside for Rex's own harness; a broken hooks.json refuses" {

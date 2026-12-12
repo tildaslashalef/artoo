@@ -3490,9 +3490,10 @@ right: a rerun on a set-up guest changes nothing and says so (exit 0,
    --agent A` for each harness `rex skill status` detects (Claude Code,
    Codex, OpenCode, pi) with an item outdated or missing or session
    naming off; skipped with a note when none is detected. Claude counts
-   as detected when the agent profile writes under `~/.claude`: Rex
-   detects Claude by that directory, which step 9 creates on a fresh
-   guest, after this step has run. Items Rex
+   as detected when `claude` is on the guest user's PATH and the agent
+   profile writes under `~/.claude`: Rex detects Claude by that
+   directory, which step 9 creates on a fresh guest, after this step has
+   run. Items Rex
    reports `foreign` or `unreadable` are left alone and named in the
    plan; a `foreign` item is replaced only by `rex skill setup --force`
    on the guest, never by artoo.
@@ -3556,8 +3557,8 @@ copies it, and copies it again after it changes.
 | Profile path | Guest path |
 | --- | --- |
 | `tiers.json` | `~/.agents/tiers.json` (must be a JSON object) |
-| `rules/AGENTS.md` | `~/.claude/CLAUDE.md`, and `~/.gemini/config/AGENTS.md` when `agy` is present |
-| `skills/NAME/**` | `~/.agents/skills/NAME/**`, `~/.claude/skills/NAME/**`, and `~/.gemini/config/skills/NAME/**` when `agy` is present (`skills/rex` is skipped: `rex skill setup` owns it) |
+| `rules/AGENTS.md` | `~/.claude/CLAUDE.md`, `~/.gemini/config/AGENTS.md` |
+| `skills/NAME/**` | `~/.agents/skills/NAME/**`, `~/.claude/skills/NAME/**`, `~/.gemini/config/skills/NAME/**` (`skills/rex` is skipped: `rex skill setup` owns it) |
 | `claude/settings.json` | merged into `~/.claude/settings.json` |
 | `claude/**` (other files; a top-level `claude/README.md` skipped) | `~/.claude/**` |
 | `agy/settings.json` | merged into `~/.gemini/antigravity-cli/settings.json` |
@@ -3565,9 +3566,13 @@ copies it, and copies it again after it changes.
 | `agy/**` (other files) | `~/.gemini/config/**` |
 
 Anything else in the directory (a `README.md`, `.git/`, `.DS_Store`) is
-ignored. Only the rows that say so depend on `agy` being present; the
-`claude/**` and other `agy/**` rows are written whatever is installed;
-the permission kind alone follows which agents are there (§18.3 step 9).
+ignored. A guest path under `~/.claude` is written only when `claude`
+is on the guest user's PATH, and one under `~/.gemini` only when `agy`
+is; otherwise it is neither written nor counted in `rex status` or
+`vm verify` (a file artoo wrote there before stays in the manifest).
+The `~/.agents` paths are shared by every agent and are always
+written. The permission kind follows which agents are there on its own
+terms (§18.3 step 9).
 Every guest-side read and write of the profile runs as the guest user,
 never root: the home's links are the user's to set, and root following
 one would reach outside it. Files keep their executable bit (0755, else
