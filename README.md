@@ -67,6 +67,7 @@ Dry run: nothing was sent.
 | **Publish on purpose**: a Cloudflare Tunnel exposes chosen services; nothing else is reachable from the internet | `cf tunnel route add`, `cf dns` |
 | **Isolate a guest**: a firewall at its Proxmox NIC, so a compromised guest cannot reach the rest of the LAN | `vm fence` |
 | **Reach the lab from away**: a Tailscale subnet router guest, the tailnet's devices, routes, split DNS and policy | `router setup`, `ts …` |
+| **See what is backed up**: a Proxmox backup job that selects one pool; new guests join it, and every listing shows who is left out | `backup status`, `backup add`, `vm new` |
 | **Watch the lab**: a watchdog guest with VictoriaMetrics, Loki, Grafana and ntfy; metrics and logs from every guest and the host, alerts on your phone | `watch setup`, `watch enroll`, `status` |
 | **Drive the gateway** through UniFi's Integration API, every endpoint checked against the official OpenAPI export | `gw …`, `dns …` |
 | **Run coding agents on guests** with [Rex](https://www.superlogical.com/rex), sessions that outlive the connection | `vm new --rex`, `rex setup`, `rex status`, `rex restart`, `rex hosts sync` |

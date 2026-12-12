@@ -29,7 +29,9 @@ identical commands, config and behavior; only the credential store
 backend differs (§6).
 
 Out of scope: host package management, clustering/Ceph, LXC management
-(reported, not managed), consoles/VNC, a TUI, backups, gateway
+(reported, not managed), consoles/VNC, a TUI, making or restoring
+backups (artoo shows a pool-based `vzdump` job and manages its pool,
+§9.19), gateway
 firmware/OS administration, and tailnet administration beyond the lab's
 side (the policy, users and settings stay in the operator's console; the
 subnet router, lab devices and split DNS are in scope, §9.8, §17).
@@ -120,13 +122,13 @@ artoo vm stop VM                      forced stop (destructive confirmation)
 artoo vm set VM KEY=VALUE… [--reboot] allowlisted config keys, digest-guarded (§9.13); name= only on foreign VMs
 artoo vm rename OLD NEW               rename an artoo guest everywhere its name lives (§9.18; typed confirmation)
 artoo vm disk grow VM SIZE [--disk SLOT]  grow a disk and the guest's root filesystem (§9.15)
-artoo vm clone VM NEWNAME [--id VMID]
+artoo vm clone VM NEWNAME [--id VMID] [--backup]   --backup: the copy joins backup.pool (§9.19)
 artoo vm rm VM [--keep-dns]           destroy VM + disks and every record artoo keeps of it (§9.3)
 artoo vm snap ls VM | add VM NAME [-d TEXT] [--ram] | rm VM NAME | rollback VM NAME
 artoo vm snap prune VM|--all [--keep N] [--older-than DAYS]
                                       delete artoo-owned snapshots beyond the cap or age (§9.16)
 artoo vm new [NAME] [-s SIZE] [--cores N] [--memory SIZE] [--disk GIB] [--ip ADDR] [--id VMID]
-                    [--template T] [--role ROLE] [--ssh-jump] [--no-dns] [--no-watch] [--rex|--no-rex]   (§9.3)
+                    [--template T] [--role ROLE] [--ssh-jump] [--no-dns] [--no-watch] [--no-backup] [--rex|--no-rex]   (§9.3)
 artoo vm verify VM|--all [--full] [--no-dns]   read-only readiness checks (§9.4)
 artoo vm upgrade VM [--snapshot]      install the guest's pending package updates (§9.12, §9.16)
 artoo vm upgrade --all                every ordinary guest in one plan; not edge, router, watchdog (§9.12)
@@ -135,6 +137,9 @@ artoo vm ssh-config [--repin VM]      write ~/.artoo/ssh_config: strict plain ss
 artoo vm cp SRC DST [-r] [--force]    copy as <user> to, from or between guests, SHA-256 checked (§9.10)
 artoo vm password VM [--show|--reset] copy the guest user's password to the clipboard; --show prints it (TTY only, §7); --reset sets a new one (§9.17)
 artoo vm fence VM [--off]             Proxmox NIC firewall around a guest (§9.11)
+
+artoo backup status | ls [VM] | add VM… | rm VM…
+                                      the guests a pool-based vzdump job backs up (§9.19)
 
 artoo template ls | show T | build T [--id VMID] | rm T | vendor [T]
 artoo image ls | fetch IMAGE | rm IMAGE    pinned images on Proxmox (never the workstation)
@@ -181,6 +186,7 @@ artoo rex hosts sync                  the workstation's Rex hosts for guests tag
   what the command's help names: `VM@SNAPSHOT`, a record's FQDN, `all`
   with `--all`, `gw api`'s PATH as typed, the tailnet). They are `vm rm`,
   `vm stop`, `vm snap rollback|rm|prune`, `vm fence`, `vm rename`,
+  `backup rm` (the guests' names, comma-separated),
   `template rm`, `image rm`, `dns rm`, `cf dns rm`, `cf tunnel route rm`,
   `svc rm`, `ts device rm`, `ts policy apply`, `watch forget`, gateway
   deletes, device restarts and port cycles, firewall/ACL/network/Wi-Fi
@@ -418,6 +424,7 @@ with its default:
 | `guests.fence_allow_out` | empty | fenced guests' outbound exceptions, `VM PEER PROTO PORTS` entries separated by `;` (§9.11) |
 | `guests.snapshot_keep` | `2` | 1–10: artoo-owned snapshots (`artoo-…`) a guest may hold; `--snapshot` refuses at the cap, `vm snap prune` keeps this many (§9.16) |
 | `guests.snapshot_max_age_days` | `14` | 1–365: an older artoo-owned snapshot is a warning in `status`, `vm verify` and `vm snap ls`, and `vm snap prune` selects it (§9.16) |
+| `backup.pool` | empty | the Proxmox resource pool a `vzdump` job backs up (`[A-Za-z0-9._-]` parts, up to three joined by `/` for a nested pool; at most 64 characters); empty: artoo shows and manages no backups (§9.19) |
 | `rex.channel` | `stable` | Rex's apt suite: `stable`, `preview` or `snapshot`; a guest's tag `rex-<channel>` overrides it (§18.2) |
 | `rex.default` | `false` | `vm new` sets up Rex on ordinary guests (§18.2) |
 | `agents.profile` | empty | the agent profile's directory on the workstation; empty: none (§18.5) |
@@ -563,6 +570,10 @@ One token, built-in roles:
   itself; among built-in roles only `Administrator` carries it. PVE ACLs
   replace rather than merge along the path, so the `/nodes/<node>` entry
   repeats the four built-in roles.
+- With `backup.pool` set, `backup add|rm` need one more single-privilege
+  custom role, `ArtooPool = Pool.Allocate`, on `/` beside the built-in
+  roles (entries on one path add up); `vm new` and `vm clone --backup`
+  do not (§9.19). `doctor --connect` reports whether the token holds it.
 - Setup and verification: [API.md](API.md) §2 and GUIDE.md. Rotation is an
   operator-approved host change over the root SSH key, fed to
   `artoo auth set pve --stdin`.
@@ -801,14 +812,17 @@ no server IDs are stored in the repository.
    refused when taken), free space on `local-zfs`, the address (§9.5),
    the guests' network on UniFi, no other VM and no DNS record with that
    name, and the watchdog (a VM tagged `role-watch`) to enroll with.
+   With `backup.pool` set and no `--no-backup`: the pool and its jobs
+   (§9.19); a pool Proxmox does not have refuses.
 3. **Plan + confirm**, one confirmation for the whole workflow.
 4. **Steps**, in this order, each only when the observed state needs it:
 
    | Step | Does |
    | --- | --- |
    | generate password | a new password stored as `guest/<name>` (§6); only its SHA-512 crypt hash goes on |
-   | clone template | full clone of the template to the VMID, task tracked |
-   | configure cloud-init | one digest-guarded PUT: `cores`, `memory`, `ciuser=<guests.user>`, `cipassword=<hash>`, `sshkeys`, `ipconfig0` (static address, gateway), `nameserver` (the gateway), `searchdomain=<guests.domain>`, the template's `cicustom` (`vendor=local:snippets/artoo-vendor-<rev>.yaml`), tags `artoo` (+ `role-ROLE`, `ssh-jump`, `no-watch`) |
+   | clone template | full clone of the template to the VMID, task tracked; with `backup.pool` set and no `--no-backup`, with `pool=<backup.pool>`, so the clone joins the pool (§9.19) |
+   | add to backup pool | only when continuing a guest that is not in `backup.pool`: `PUT /pools` (needs `Pool.Allocate`); a failure fails only this step, `backup add NAME` repairs it |
+   | configure cloud-init | one digest-guarded PUT: `cores`, `memory`, `ciuser=<guests.user>`, `cipassword=<hash>`, `sshkeys`, `ipconfig0` (static address, gateway), `nameserver` (the gateway), `searchdomain=<guests.domain>`, the template's `cicustom` (`vendor=local:snippets/artoo-vendor-<rev>.yaml`), tags `artoo` (+ `role-ROLE`, `ssh-jump`, `no-watch`, `no-backup`) |
    | reserve address | the UniFi client record for the clone's `net0` MAC: name and Fixed IP (§9.5) |
    | resize disk | `scsi0` to the size, when larger than the template's |
    | start VM | task tracked |
@@ -834,14 +848,16 @@ no server IDs are stored in the repository.
    `guests.extra_ssh_keys`.
 
 Public exposure is never part of `vm new`: it is per service (§9.6).
-Steps stop at the first failure and nothing is undone, with two
+Steps stop at the first failure and nothing is undone, with three
 exceptions that are recorded and let the workflow go on, so the guest
-can be inspected: a failed or degraded cloud-init, and a failed ssh
-config update (`vm ssh-config` repairs it). A failed step or check
+can be inspected: a failed or degraded cloud-init, a failed ssh
+config update (`vm ssh-config` repairs it), and a failed addition to
+the backup pool (`backup add` repairs it). A failed step or check
 exits 8. Re-running `vm new NAME` on a VM artoo created (tag `artoo` and
 a stored `guest/<name>`) continues: it configures again when `ciuser`,
 `cipassword` or the static address is missing, resizes a smaller disk,
-starts a stopped VM, reserves a missing client record (refused while
+starts a stopped VM, adds a guest missing from `backup.pool` (unless
+`--no-backup`), reserves a missing client record (refused while
 another client holds the address, §9.5; a record with another name or
 Fixed IP is refused), adds a missing DNS record (one pointing elsewhere
 is refused), and always runs the agent, cloud-init, reboot and host key
@@ -853,7 +869,7 @@ failure stops the run. From the Keychain password on, the steps are
 independent of each other: a failed one fails only itself, the rest
 still run, and the run ends with exit 8 naming every leftover with the
 command that repairs it (`vm ssh-config`, `watch forget`, `ts device
-rm`, `rex hosts sync`).
+rm`, `rex hosts sync`, `backup rm`).
 
 | Step | Does |
 | --- | --- |
@@ -867,6 +883,7 @@ rm`, `rex hosts sync`).
 | remove Rex host | its Rex host on the workstation, when `~/.artoo/rex-hosts.json` records it (§18.10); skipped with a note without a running Rex; a host saved in Rex for Mac is noted, to be removed there too (§18.10) |
 | forget in watch | its metrics on a running watchdog, so alerts about it resolve (§9.9) |
 | remove from the tailnet | its device, when it is a lab device (§17) |
+| leave backup pool | when the VM is in `backup.pool`: reads the pool again. Proxmox drops a destroyed guest from its pool itself; a VMID still listed fails the step, naming `backup rm VMID` |
 
 Refused before planning: a template (`template rm`), a VM with
 `protection` set (`vm set VM protection=no` first; checked before the
@@ -904,6 +921,7 @@ the last column says otherwise. Any failure → exit 8.
 | Alloy | enrolled and running (§9.9) | not checked without a `role-watch` VM, on the watchdog itself, or on a guest tagged `no-watch` |
 | fence | §9.11, on a guest tagged `fenced` | warning: the datacenter firewall is off; not checked on a guest that is not fenced |
 | snapshots | the VM's snapshots can be read; the detail counts them (and artoo's) | warning: an artoo-owned snapshot older than `guests.snapshot_max_age_days`, naming `vm snap prune VM` (§9.16) |
+| backup | only with `backup.pool` set (no row otherwise): the guest is in the pool; the detail gives its newest backup on the pool's jobs' storages, or "no backup yet" (§9.19) | warning: an expected guest (§9.19) not in the pool, naming `backup add VM`; in the pool but no job selects it; the pool or a storage not read. Not checked: a guest outside the pool that is not expected there (tag `no-backup`, `role-edge`, `role-watch`, a template, a VM artoo did not make) |
 | SSH key login | from the workstation, strict host key keyed by VM name | |
 | client record | UniFi record for the VM's MAC, with the VM's name and its address as Fixed IP | |
 | DNS record, answer | record on UniFi; `dig @<gateway>` from the workstation resolves it | not checked: the answer without `dig`, both with `--no-dns` |
@@ -1106,7 +1124,8 @@ text. Public routes (§14) point at a service: `cloudflared` → Caddy on
 
 The always-on guest that terminates HTTPS for service names (§9.6) and
 runs the Cloudflare Tunnel connector (§14). Rebuilt from this section,
-never backed up.
+never backed up: `vm new --role edge` leaves it out of `backup.pool`
+(§9.19).
 
 - **Machine:** `vm new bespin --role edge --size small --cores 1` → 1
   vCPU, 2 GiB (the Go build peaks at about 1–1.5 GiB; guests have no
@@ -1248,7 +1267,8 @@ Tailscale runs on Proxmox; the edge VM stays without Tailscale.
 ### 9.9 Watchdog VM `scarif`
 
 The watchdog is rebuilt from this section, never backed up: metrics and
-logs are lost with the VM (backups are out of scope, §1).
+logs are lost with the VM; `vm new --role watch` leaves it out of
+`backup.pool` (§9.19).
 
 - **Machine.** `vm new scarif --role watch --size medium --ip <fixed pool
   address>` → 2 vCPU, 4 GiB, 40 GiB; `vm set scarif onboot=yes`. Exactly
@@ -2140,7 +2160,7 @@ and startup), "Protection", "Hot vCPUs", "CPU limit", "CPU weight",
 ### 9.16 Snapshots before changes (`--snapshot`, `vm snap prune`)
 
 A snapshot is a rollback point for a change, not a backup: it lives on
-the guest's storage (backups are out of scope, §1). artoo never schedules
+the guest's storage (backups are a Proxmox job, §9.19). artoo never schedules
 snapshots (it runs on a workstation; Proxmox schedules only backups);
 guest-changing commands take one first, and bounded retention keeps them
 from filling the pool. On a thin-provisioned ZFS pool (`sparse 1`) a
@@ -2374,6 +2394,103 @@ under either name, so a stopped run continues.
   command runs neither `vm verify` (§9.4) nor an SSH login; the result
   tells the operator to ("check it with 'artoo vm verify NEW'").
 
+### 9.19 Backups (`backup`)
+
+A lab backs up its lasting guests with a Proxmox `vzdump` job whose
+selection is a resource pool (`--pool`), not `--all`, so disposable
+guests never fill the backup storage. `backup.pool` (§5) names that
+pool. artoo never creates, changes or runs a job and never restores:
+it shows the jobs whose `pool` is `backup.pool`, lists the backups on
+their storages, and adds guests to the pool and takes them out. While
+`backup.pool` is empty the `backup` commands refuse (exit 2, naming
+`config set backup.pool`) and no other command reads backups.
+
+- **Reads** need only the roles of §7: the pool (`GET /pools?poolid=P`:
+  its VMs and containers; a pool Proxmox does not have refuses, exit 2),
+  the jobs (`GET /cluster/backup`, those with `pool` = P), the backups
+  on each of their storages (`…/storage/<s>/content?content=backup`,
+  with `vmid` for one guest), the guests no job covers
+  (`/cluster/backup-info/not-backed-up`) and the node's newest `vzdump`
+  task. [API.md](API.md) §2 has the facts.
+- **Expected guests:** an artoo guest (tag `artoo`), not a template, not
+  tagged `no-backup` (`vm new --no-backup`), and not the edge or the
+  watchdog (tags `role-edge`, `role-watch`), which are rebuilt rather
+  than backed up (§9.7, §9.9). Only an expected guest outside the pool
+  or every job is a warning; the others are listed, not warned about.
+- **`backup status`:** the pool (comment, guest count, the newest
+  `vzdump` run: its age, result and task handle), one block per job
+  (schedule, storage, the job's own retention or "the storage's", mode,
+  next run, a disabled job marked), then one row per guest in the pool:
+  GUEST, VMID, LAST BACKUP (age), SIZE, KEPT (backups on the jobs'
+  storages) and STATUS — ok, "no backup yet", "missed the last run" (its
+  newest backup is more than 12 hours older than the newest of any
+  guest in the pool) or "not read" (a storage could not be read; named
+  below the table). Then the expected guests no job covers (a warning
+  naming `backup add VM`) and the others ("Also outside every job").
+  Warnings — no job selects the pool, a disabled job, a failed last run,
+  a guest with no or a missed backup, an unread storage, an expected
+  guest no job covers — do not change the exit code. JSON: `pool`,
+  `comment`, `jobs[]` (`id`, `enabled`, `schedule`, `storage`, `pool`,
+  `all`, `vmid`, `mode`, `retention`, `next_run`, `comment`),
+  `members[]` (`vmid`, `name`, `template`, `backups`, `newest`, `size`,
+  `state`), `not_backed_up[]` (`vmid`, `name`, `expected`, `reason`),
+  `last_run` (as `task ls`), `unread`, `latest`; `meta.warnings` counts
+  them.
+- **`backup ls [VM]`:** the backups on the jobs' storages, by VMID and
+  newest first: GUEST, VMID, CREATED, AGE, SIZE, NOTES (the job's notes
+  template; "(protected)" marked), STORAGE. VM narrows to one guest; a
+  VMID whose guest no longer exists is accepted. No job selecting the
+  pool exits 2. JSON rows: `storage`, `vmid`, `guest`, `volid`,
+  `ctime`, `size`, `notes`, `protected`; `meta` adds `pool` and
+  `storages`.
+- **`backup add VM…`** (normal) and **`backup rm VM…`** (destructive:
+  the typed target is the guests' names, comma-separated in the order
+  given, duplicates once) run the pipeline (§8.2) with one `PUT /pools`
+  (`poolid`, `vms`, and `delete=1` for `rm`; never `allow-move`). Guests
+  already in the pool (`add`) or not in it (`rm`) are noted and left;
+  nothing to change exits 5. `add` refuses a guest in another pool
+  (`/cluster/resources`'s `pool`): Proxmox keeps a guest in one pool and
+  artoo never moves one. `rm` accepts a VMID still in the pool after its
+  guest was destroyed. The plan names the job that will (or no longer)
+  back the guests up, or notes that none selects the pool; `rm` says the
+  existing backups stay until the retention prunes them. Both need
+  `Pool.Allocate` on the pool (§7): Proxmox's 403 exits 3 naming it.
+  Verify: the pool read again shows the change.
+- **`vm new`** (§9.3): the clone joins the pool through the clone's own
+  `pool` parameter, for which Proxmox asks only `VM.Allocate` on the new
+  VMID, not `Pool.Allocate`; a continued run adds a missing guest with
+  `PUT /pools`, which does need it. `--no-backup`, `--role edge` and
+  `--role watch` leave the guest out and tag it `no-backup`; a continued
+  run of a guest so tagged leaves it out too. A guest that should have
+  joined and is not in the pool afterwards fails `vm new`'s verify
+  (exit 8, naming `backup add NAME`), although `vm verify` only warns.
+- **`vm clone --backup`:** the copy joins the pool the same way and the
+  pool is read back; without `backup.pool` it is a usage error. Without
+  `--backup`, with `backup.pool` set, the plan says the copy is not
+  backed up (copies are often short-lived). A copy keeps the source's
+  tags, so a copy of an artoo guest left out is warned about like any
+  expected guest until it joins, is tagged `no-backup`, or is removed.
+- **`vm rm`** (§9.3): its step "leave backup pool" reads that Proxmox
+  dropped the destroyed guest from the pool.
+- **`vm ls`:** a BACKUP column before TAGS — `yes` (in the pool), `no`
+  (a warning for an expected guest), `off` (tagged `no-backup`); a pool
+  Proxmox does not have is a warning line. JSON `meta.backup_pool` and
+  `meta.backup_members` (VMIDs; null when Proxmox has no such pool),
+  only with `backup.pool` set.
+- **`vm show`:** a Backup line — `pool P, job J at SCHEDULE; last 6h ago,
+  3 kept`, "no backup yet", "pool P, but no backup job selects it" (a
+  warning), "NOT backed up: not in pool P" (a warning), or "left out of
+  pool P (tag no-backup)". JSON `backup` (`pool`,
+  `member`, `left_out`, `jobs`, `schedule`, `backups`, `newest`), or
+  `backup_note` when it could not be read.
+- **`vm verify`** has a backup check (§9.4) and **`status`** a Backups
+  section (§11). **`doctor --connect`** has a "backup pool" check: the
+  pool exists (failed otherwise), a job selects it (a warning
+  otherwise), and the token holds `Pool.Allocate` on `/pool/P` (`GET
+  /access/permissions?path=/pool/P`; without it a warning: `backup
+  add|rm` and a continued `vm new`'s join are refused, while a new
+  guest still joins through the clone).
+
 ## 10. UniFi
 
 ### 10.1 Access
@@ -2559,6 +2676,7 @@ sections are sampled, not atomic, and rendering waits for all.
 | Guests | running/stopped/templates; per VM: state, vCPU, RAM, CPU %, guest memory (§9.14), uptime, address (stopped → `--`); below the table, guests whose `/run/reboot-required` exists (a warning, §9.1) and fenced guests whose fence drifted (§9.11) |
 | Storage | per backend, no invented totals |
 | Tasks | running + recent failures, warnings shown as warnings |
+| Backups | only with `backup.pool` set, read by its own task: each job selecting the pool (schedule, storage, next run), the newest `vzdump` run, the guests in the pool up to date, and warning lines for no job, a disabled job, a failed run, guests with no or a missed backup, an unread storage and the expected guests no job covers (§9.19) |
 | UniFi | version, WAN status, device/client counts, guest DNS records vs guests (records under `apps.` are services, not orphans) |
 | Edge | `edge status`'s checks (§9.7), drop counters towards Proxmox and UniFi first: one line when all pass, else each check that does not |
 | Router | `router status`'s checks (§9.8), the same way |

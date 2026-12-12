@@ -252,7 +252,8 @@ artoo vm rm VM --yes --confirm NAME
   grows `/` at once; otherwise at the next boot.
 - `vm rm` stops and destroys the VM and its disks, then forgets its
   UniFi client record, DNS record, stored password, pinned host key,
-  `ssh_config` block, watchdog metrics and tailnet device. It **refuses**
+  `ssh_config` block, watchdog metrics and tailnet device, and checks
+  that Proxmox dropped it from `backup.pool`. It **refuses**
   while a service name points at the VM (`svc set` or `svc rm` first)
   and for a protected VM (`vm set VM protection=no` first).
 
@@ -274,6 +275,34 @@ room; `vm snap prune` does. Proxmox (on ZFS) rolls back only to the
 newest snapshot: `vm snap rollback` names the newer ones to remove
 first. A guest that was running starts again after a rollback without
 RAM.
+
+### Backups (SPEC §9.19)
+
+```console
+artoo backup status                      # the job, its last run, each guest's newest backup, who is left out
+artoo backup ls [VM]                     # the backups on the job's storage, newest first
+artoo backup add naboo hoth -n           # into backup.pool: backed up from the job's next run
+artoo backup rm hoth --yes --confirm hoth   # out of the pool; existing backups stay until pruned
+artoo vm new hoth --no-backup -y         # a guest the job leaves out (tag no-backup)
+artoo vm clone naboo naboo-2 --backup -y # a copy joins the pool only with --backup
+```
+
+- Backups are a Proxmox `vzdump` job that selects one resource pool,
+  `backup.pool`. artoo shows the job and changes the pool's members; the
+  job itself (schedule, storage, retention), running it by hand and
+  restoring are done in the Proxmox UI or with `vzdump`/`qmrestore` over
+  SSH, each an approved host change.
+- With `backup.pool` set, `vm new` puts every guest into the pool, and
+  `vm ls`, `vm show`, `vm verify` and `status` show who is backed up. A
+  guest outside the pool is a warning unless it carries `no-backup`.
+- `backup add|rm` need `Pool.Allocate` on the pool (§15), as does a
+  continued `vm new` that adds a guest the clone did not; a new guest
+  and `vm clone --backup` join through the clone without it. `doctor
+  --connect` says whether the token has it.
+- The edge and the watchdog are rebuilt, never backed up: `vm new
+  --role edge|watch` leaves them out (tag `no-backup`).
+- A guest is in one pool at most: `backup add` refuses one that is in
+  another pool rather than moving it.
 
 ### Rename (SPEC §9.18)
 
@@ -671,7 +700,10 @@ Each credential is entered by the operator with `artoo auth set NAME`
 
 - **Proxmox token** `artoo@pve!cli`: created as in
   [QUICKSTART.md](QUICKSTART.md) §2 (roles: SPEC §7). It has no host,
-  user or permission administration. Rotation is an approved host
+  user or permission administration. With `backup.pool` set,
+  `backup add|rm` also need the single-privilege role `ArtooPool`
+  (`Pool.Allocate`) on `/` ([QUICKSTART.md](QUICKSTART.md) §2); adding
+  it is an approved host change. Rotation is an approved host
   change:
 
   ```console
