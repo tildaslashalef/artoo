@@ -23,6 +23,7 @@ pub const Config = struct {
     cloudflare: Cloudflare = .{},
     tailscale: Tailscale = .{},
     guests: Guests = .{},
+    backup: Backup = .{},
     rex: Rex = .{},
     agents: Agents = .{},
 
@@ -101,6 +102,11 @@ pub const Config = struct {
         /// and `vm snap prune` selects it.
         snapshot_max_age_days: u32 = 14,
     };
+    /// Backups: the Proxmox resource pool a `vzdump` job backs up.
+    pub const Backup = struct {
+        /// The pool's ID; empty: artoo manages no backups.
+        pool: []const u8 = "",
+    };
     /// Rex on ordinary guests.
     pub const Rex = struct {
         /// The apt suite `rex setup` writes.
@@ -117,7 +123,7 @@ pub const Config = struct {
 
 pub const RexChannel = enum { preview, snapshot, stable };
 
-pub const Check = enum { none, https_url, path, ident, token_id, hostname, seconds, client_id, tailnet, ts_tags, snapshot_keep, days, ipv4_range, ipv4_cidr, username, label_list, fence_list, path_list, optional_path };
+pub const Check = enum { none, https_url, path, ident, token_id, hostname, seconds, client_id, tailnet, ts_tags, snapshot_keep, days, ipv4_range, ipv4_cidr, username, label_list, fence_list, path_list, optional_path, pool_id };
 
 pub const Key = struct {
     name: []const u8,
@@ -160,6 +166,7 @@ pub const keys = [_]Key{
     .{ .name = "guests.fence_allow_out", .help = "Fenced guests' outbound exceptions: 'VM PEER tcp|udp PORTS' entries separated by ';'", .check = .fence_list },
     .{ .name = "guests.snapshot_keep", .help = "artoo-owned snapshots a guest may hold (--snapshot cap, prune keeps)", .check = .snapshot_keep },
     .{ .name = "guests.snapshot_max_age_days", .help = "Days after which an artoo-owned snapshot is a warning and pruned", .check = .days },
+    .{ .name = "backup.pool", .help = "Proxmox pool a vzdump job backs up; 'vm new' adds guests to it (empty: no backups)", .check = .pool_id },
     .{ .name = "rex.channel", .help = "Rex apt suite 'rex setup' installs from (a guest's tag rex-<channel> wins)" },
     .{ .name = "rex.default", .help = "'vm new' sets up Rex on ordinary guests (true|false)" },
     .{ .name = "agents.profile", .help = "Directory of agent rules, skills and settings 'rex setup' copies (empty: none)", .check = .optional_path },
@@ -339,6 +346,7 @@ fn checkString(arena: Allocator, k: Key, s: []const u8, msg: *[]const u8) Alloca
         .https_url => validHttpsUrl(s),
         .path => s.len > 0 and std.mem.findScalar(u8, s, 0) == null,
         .optional_path => std.mem.findScalar(u8, s, 0) == null,
+        .pool_id => validPoolId(s),
         .ident => s.len > 0 and allChars(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"),
         .token_id => validTokenId(s),
         .client_id => allChars(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"),
@@ -357,6 +365,7 @@ fn checkString(arena: Allocator, k: Key, s: []const u8, msg: *[]const u8) Alloca
         .https_url => "an https:// URL with a host",
         .path => "a file path",
         .optional_path => "a path (empty: none)",
+        .pool_id => "a Proxmox pool ID: letters, digits, '.', '_' or '-', nested up to 3 levels with '/' (empty: none)",
         .ident => "letters, digits, '.', '_' or '-'",
         .token_id => "user@realm!tokenname",
         .client_id => "letters, digits, '_' or '-' (empty: not set up)",
@@ -389,6 +398,20 @@ fn validHttpsUrl(s: []const u8) bool {
     return switch (host) {
         inline else => |h| h.len > 0,
     } and uri.query == null and uri.fragment == null;
+}
+
+/// A Proxmox pool ID, or empty: `[A-Za-z0-9._-]+`, nested pools as up
+/// to three such parts joined by `/`. The 64-character cap is artoo's.
+fn validPoolId(s: []const u8) bool {
+    if (s.len == 0) return true;
+    if (s.len > 64) return false;
+    var parts: usize = 0;
+    var it = std.mem.splitScalar(u8, s, '/');
+    while (it.next()) |part| {
+        parts += 1;
+        if (part.len == 0 or parts > 3 or !allChars(part, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")) return false;
+    }
+    return true;
 }
 
 fn validTokenId(s: []const u8) bool {
@@ -805,6 +828,10 @@ test "validators" {
     try testing.expect(validTailnet("-") and validTailnet("T1234CNTRL") and validTailnet("example.com"));
     try testing.expect(!validTailnet("") and !validTailnet("a/b") and !validTailnet("../x") and !validTailnet("a?b"));
     try testing.expect(validTsTag("tag:lab-guest") and !validTsTag("lab-guest") and !validTsTag("tag:") and !validTsTag("tag:a b") and !validTsTag("tag:lab-router"));
+    try testing.expect(validPoolId("") and validPoolId("backup") and validPoolId("nightly_2.a-b"));
+    const too_long: [65]u8 = @splat('x');
+    try testing.expect(validPoolId("lab/backup") and validPoolId("a/b/c") and !validPoolId("a/b/c/d") and !validPoolId("/a") and !validPoolId("a//b"));
+    try testing.expect(!validPoolId("a b") and !validPoolId("a,b") and !validPoolId(&too_long));
     try testing.expect(validTsTags("tag:lab-guest") and validTsTags("tag:lab-guest, tag:lab-app") and !validTsTags("") and !validTsTags("tag:lab-guest,") and !validTsTags("tag:lab-guest,tag:lab-router"));
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

@@ -28,6 +28,7 @@ const section_titles = [_]struct { []const u8, []const u8 }{
     .{ "pve", "Proxmox (pve)" },
     .{ "unifi", "UniFi (unifi)" },
     .{ "guests", "Guests" },
+    .{ "backup", "Backups (backup)" },
     .{ "rex", "Rex (rex)" },
     .{ "agents", "Coding agents (agents)" },
 };
@@ -394,6 +395,9 @@ test "config: show renders sections, marks defaults" {
         \\  fence_allow_out        --  (default)
         \\  snapshot_keep          2  (default)
         \\  snapshot_max_age_days  14  (default)
+        \\
+        \\Backups (backup)
+        \\  pool                   --  (default)
         \\
         \\Rex (rex)
         \\  channel                stable  (default)
