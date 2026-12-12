@@ -42,6 +42,16 @@ Proxmox ACLs replace rather than merge along a path, so the node entry
 repeats the four roles. The last command prints the token secret: keep
 it for step 5 and paste it nowhere else.
 
+**Backups (optional).** If a Proxmox backup job backs up a resource
+pool, artoo can put each new guest into it and show what is backed up
+(`backup.pool`, set in step 5). To let `artoo backup add|rm` change the
+pool's members too, give the token one more role:
+
+```console
+pveum role add ArtooPool --privs Pool.Allocate
+pveum acl modify / --users artoo@pve --roles ArtooPool
+```
+
 artoo also needs:
 
 - **Root SSH to the host** with your key (`~/.ssh/id_ed25519` by
@@ -94,6 +104,7 @@ artoo config set guests.address_pool 192.168.1.200-192.168.1.254
 artoo config set guests.gateway 192.168.1.1/24
 artoo config set guests.user ops                       # the account on every guest (default artoo)
 artoo config set guests.reserved_names nas,printer     # your own device names: never used or published
+artoo config set backup.pool backup                    # optional: the pool your backup job backs up (step 2)
 artoo config show
 ```
 

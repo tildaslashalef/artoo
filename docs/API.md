@@ -176,6 +176,11 @@ Under `/proxy/network/v2/api/site/default/`:
   | resize | `VM.Config.Disk` |
   | snapshots | `VM.Snapshot` (rollback also `VM.Snapshot.Rollback`) |
   | delete a storage volume | `Datastore.Allocate` |
+  | read a pool (`GET /pools`) | `Pool.Audit` on `/pool/<id>` (in `PVEAuditor`) |
+  | change a pool's members (`PUT /pools`) | `Pool.Allocate` on `/pool/<id>` (in no role artoo's token holds), and the right to change permissions on each guest added or removed (`check_perm_modify`; from the source: `VM.Allocate` on `/vms/<id>`, unverified live) |
+  | clone into a pool (`pool`) | the clone's check is `VM.Allocate` on `/vms/<newid>` *or* on `/pool/<pool>`: no `Pool.Allocate` (from `apidoc.js`, unverified live) |
+  | backup jobs, guests outside every job | `Sys.Audit` on `/` |
+  | backups on a storage | `Datastore.Audit` or `Datastore.AllocateSpace` on `/storage/<id>` |
 
 - **Errors:** pveproxy puts the message in the status line's reason
   phrase (sometimes also in JSON `message`/`errors`). A missing VM
@@ -248,6 +253,34 @@ Under `/proxy/network/v2/api/site/default/`:
   `start`. On ZFS, `volume_rollback_is_possible` (`ZFSPoolPlugin.pm`)
   lists every snapshot created after the target as a blocker: only the
   newest snapshot can be rolled back to.
+- **Backups and pools** (`apidoc.js`, pve-manager 9.2.21; SPEC §9.19):
+  - `GET /pools?poolid=P` returns the pool with `comment` and `members`:
+    `id`, `node`, `type` (`qemu`, `lxc`, `openvz`, `storage`), `vmid`
+    and the resource's other fields. artoo takes an empty answer and a
+    "does not exist" error alike as no such pool (which one Proxmox
+    gives is unverified live).
+  - `PUT /pools` takes `poolid`, `vms` (comma-separated VMIDs),
+    `storage`, `delete` (remove the listed members) and `allow-move`
+    (take a guest from another pool; artoo never sends it). A guest is
+    in at most one pool; `/cluster/resources` shows it as `pool`, the
+    per-node `/qemu` list does not.
+  - `POST …/qemu/{id}/clone` takes `pool`: the new VM joins it.
+  - Destroying a VM drops it from its pool (`remove_vm_access`, from
+    the source; unverified live — `vm rm` reads the pool again); `purge`
+    also removes its VMID from backup jobs and replication.
+  - `GET /cluster/backup` lists the jobs: `id`, `enabled` (absent means
+    enabled), `schedule`, `storage`, the selection (`all`, `vmid`,
+    `pool`, `exclude`), `mode`, `prune-backups` (an object of `keep-*`
+    counts), `next-run`, `comment`, `notes-template`.
+  - `GET /cluster/backup-info/not-backed-up` lists the guests no job
+    selects: `vmid`, `name`, `type`.
+  - `GET /nodes/{node}/storage/{s}/content?content=backup[&vmid=N]`
+    lists backups: `volid`, `vmid`, `ctime`, `size`, `notes`,
+    `protected`, `format`.
+  - `GET /nodes/{node}/tasks?typefilter=vzdump` lists backup runs.
+  - `GET /access/permissions?path=P` maps each path to the token's
+    effective privileges there, each to its propagate flag (`0` or
+    `1`): a privilege listed is held either way.
 - **Storage status:** `GET /nodes/{node}/storage/{storage}/status`
   returns `total`, `used`, `avail` (bytes), `type`, `active`, `enabled`,
   `shared`.
