@@ -90,8 +90,12 @@ fn dispatchInner(p: Process, root: *const cli.Command, words: []const []const u8
         }
     }
     const ui_opts: ui.Ui.Options = .{ .color = globals.color orelse .auto, .ascii = globals.ascii };
-    const out_ui = try ui.Ui.detect(p.io, p.out_file, p.env, ui_opts);
-    const err_ui = try ui.Ui.detect(p.io, p.err_file, p.env, ui_opts);
+    var out_ui = try ui.Ui.detect(p.io, p.out_file, p.env, ui_opts);
+    var err_ui = try ui.Ui.detect(p.io, p.err_file, p.env, ui_opts);
+    if (p.test_hooks.clock) |t| {
+        out_ui.now = t;
+        err_ui.now = t;
+    }
     const json = globals.output == .json;
 
     switch (parsed) {

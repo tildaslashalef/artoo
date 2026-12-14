@@ -68,6 +68,9 @@ pub const Context = struct {
         /// A fixed end for `host top --since`'s window (Unix seconds), so
         /// recorded times in a fixture stay inside it.
         now: ?i64 = null,
+        /// The moment relative times ("3d ago") are measured from (Unix
+        /// seconds), so a fixture's fixed dates read the same on any day.
+        clock: ?i64 = null,
     };
 
     pub const Update = struct {

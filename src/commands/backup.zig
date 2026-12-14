@@ -821,6 +821,8 @@ pub const status_routes = [_]testkit.Gateway.FakeServer.Route{
 };
 
 pub fn backupConfig(g: *testkit.Gateway) !void {
+    // The fixtures' dates are fixed; read them from the day they were written.
+    g.h.hooks.clock = 1797077470;
     try g.tmp.dir.createDirPath(testing.io, ".artoo");
     try g.tmp.dir.writeFile(testing.io, .{ .sub_path = ".artoo/config.json", .data = "{\"schema_version\":1,\"backup\":{\"pool\":\"backup\"}}\n" });
 }
