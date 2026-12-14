@@ -32,6 +32,10 @@ const Rule = edge.Rule;
 /// Marks a guest fenced by `vm fence`.
 pub const tag = "fenced";
 
+/// Lets a fenced guest reach the internet on any TCP port; the LAN stays
+/// blocked, since its rule comes after the private drops.
+pub const internet_tag = "fence-internet";
+
 const private_v4 = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,169.254.0.0/16";
 const private_v6 = "fc00::/7,fe80::/10";
 
@@ -60,6 +64,8 @@ pub const Inputs = struct {
     /// The watchdog's address; null without one.
     watch: ?[]const u8 = null,
     allow: []const Exception = &.{},
+    /// Tagged `fence-internet`: any TCP port to non-private addresses.
+    internet: bool = false,
 };
 
 /// The fence rules, first match wins.
@@ -94,6 +100,10 @@ pub fn rules(a: std.mem.Allocator, in: Inputs) ![]const Rule {
     try out.appendSlice(a, &.{
         .{ .type = "out", .action = "DROP", .dest = private_v4, .comment = "artoo: no other private IPv4" },
         .{ .type = "out", .action = "DROP", .dest = private_v6, .comment = "artoo: no private IPv6" },
+    });
+    // After the private drops, so it can only reach the internet.
+    if (in.internet) try out.append(a, .{ .type = "out", .action = "ACCEPT", .proto = "tcp", .comment = "artoo: internet, any TCP port (tag " ++ internet_tag ++ ")" });
+    try out.appendSlice(a, &.{
         .{ .type = "out", .action = "ACCEPT", .proto = "tcp", .dport = "80,443", .comment = "artoo: web" },
         .{ .type = "out", .action = "ACCEPT", .proto = "udp", .dport = "123", .comment = "artoo: NTP" },
         .{ .type = "out", .action = "ACCEPT", .macro = "Ping", .comment = "artoo: ping out" },
@@ -238,6 +248,7 @@ pub fn inputsWith(ctx: *Context, c: *pve.Client, lab: Lab, v: vms.Vm, routes: []
         .ssh_jump = known_hosts.wantsJump(v.tags),
         .watch = lab.watch_addr,
         .allow = allow.items,
+        .internet = template.taggedWith(v.tags, internet_tag),
     };
 }
 
@@ -444,7 +455,7 @@ const FenceOp = struct {
             .changes = changes.items,
             .impact = try a.dupe([]const u8, &.{
                 try std.fmt.allocPrint(a, "In: {s}{s}SSH from {s}, ping from the LAN", .{ if (ins.items.len > 0) ins.items else "", if (ins.items.len > 0) " via the edge; " else "", if (op.inputs.ssh_jump) "Proxmox only" else "the LAN" }),
-                try std.fmt.allocPrint(a, "Out: DNS on UniFi{s}{s}, web and NTP; nothing else on the LAN", .{ if (op.inputs.watch != null) ", the watchdog" else "", if (op.inputs.allow.len > 0) ", the configured exceptions" else "" }),
+                try std.fmt.allocPrint(a, "Out: DNS on UniFi{s}{s}, {s} and NTP; nothing else on the LAN", .{ if (op.inputs.watch != null) ", the watchdog" else "", if (op.inputs.allow.len > 0) ", the configured exceptions" else "", if (op.inputs.internet) "the internet on any TCP port (tag " ++ internet_tag ++ ")" else "web" }),
                 "Only the VM's own firewall on Proxmox changes; nothing inside the guest",
             }),
             // A takeover (rules already as derived) is undone by the tag alone.
@@ -556,7 +567,8 @@ pub const fence = struct {
         \\        only for ssh-jump guests) and ping from the LAN
         \\  out   DNS on UniFi; the watchdog's metrics and logs (8428, 3100);
         \\        the exceptions in guests.fence_allow_out; then no private
-        \\        address, but web, NTP and ping to the internet
+        \\        address, but web, NTP and ping to the internet (any TCP
+        \\        port for a guest tagged fence-internet)
         \\
         \\Everything else is dropped. The NIC only accepts the guest's static
         \\address and MAC, and the VM gets the tag 'fenced'.
@@ -570,6 +582,11 @@ pub const fence = struct {
         \\
         \\--off removes the fence again: rules, address filter, NIC flag and
         \\tag.
+        \\
+        \\A guest that needs other ports on public hosts gets the tag
+        \\fence-internet (with 'artoo vm set VM tags=...', keeping its other
+        \\tags), then 'artoo vm fence VM' again: one more rule, any TCP port,
+        \\placed after the private drops, so the LAN stays closed.
     ;
     pub const positionals = [_]cli.Positional{.{ .name = "VM", .complete = .vm, .help = "VMID or exact VM name" }};
     pub const flags = [_]cli.Flag{
@@ -695,6 +712,27 @@ test "rules: services via the edge first, SSH only from Proxmox for ssh-jump, wa
     }
     // Services are dropped without an edge VM.
     try testing.expectEqual(@as(usize, 10), (try rules(a, .{ .ad = test_ad, .services = &.{.{ .name = "x", .port = 1 }} })).len);
+}
+
+test "rules: fence-internet adds any TCP port after the private drops, never before; absent without the tag" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rs = try rules(a, .{ .ad = test_ad, .internet = true });
+    try testing.expectEqual(@as(usize, 11), rs.len);
+    try testing.expectEqualStrings("OUT DROP to " ++ private_v4, try describe(a, rs[4]));
+    try testing.expectEqualStrings("OUT DROP to " ++ private_v6, try describe(a, rs[5]));
+    try testing.expectEqualStrings("OUT ACCEPT tcp", try describe(a, rs[6]));
+    try testing.expectEqualStrings("artoo: internet, any TCP port (tag fence-internet)", rs[6].comment);
+    try testing.expectEqualStrings("OUT ACCEPT tcp 80,443", try describe(a, rs[7]));
+    try testing.expectEqualStrings("OUT DROP", try describe(a, rs[10]));
+    // Every outbound accept without a destination comes after both private drops.
+    var drops: usize = 0;
+    for (rs) |r| {
+        if (std.mem.eql(u8, r.type, "out") and std.mem.eql(u8, r.action, "DROP") and r.dest.len > 0) drops += 1;
+        if (std.mem.eql(u8, r.type, "out") and std.mem.eql(u8, r.action, "ACCEPT") and r.dest.len == 0) try testing.expectEqual(@as(usize, 2), drops);
+    }
+    for (try rules(a, .{ .ad = test_ad })) |r| try testing.expect(!std.mem.endsWith(u8, r.comment, "(tag fence-internet)"));
 }
 
 test "diff: position by position, unchanged counted, comments ignored" {

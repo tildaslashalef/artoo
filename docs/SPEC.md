@@ -1786,10 +1786,16 @@ guest; it is not an nftables policy in the VM.
   | 5 | `OUT ACCEPT tcp 8428,3100` to the watchdog (Alloy's push, §9.9) | the `role-watch` VM's static address; none without one |
   | 6 | `OUT ACCEPT` per exception (below) | `guests.fence_allow_out` |
   | 7 | `OUT DROP` to `10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,169.254.0.0/16`, then to `fc00::/7,fe80::/10` | — |
-  | 8 | `OUT ACCEPT tcp 80,443`; `OUT ACCEPT udp 123`; `OUT ACCEPT Ping`; `OUT DROP` | — |
+  | 8 | `OUT ACCEPT tcp` (any port, no destination) | a guest tagged `fence-internet`; none without the tag |
+  | 9 | `OUT ACCEPT tcp 80,443`; `OUT ACCEPT udp 123`; `OUT ACCEPT Ping`; `OUT DROP` | — |
 
   Rule 7 keeps the guest from Proxmox, UniFi's other ports, other guests
-  and other LAN clients. Every rule carries an `artoo: …` comment;
+  and other LAN clients. Rule 8 is for a guest whose public hosts and
+  ports move (a media app whose provider and download servers listen on
+  arbitrary ports): it comes after rule 7, so it can only ever reach
+  non-private addresses, and the LAN stays closed exactly as without it.
+  It is a tag, not a config key, so the fence derived from every
+  workstation is the same and it follows the guest through `vm rename`. Every rule carries an `artoo: …` comment;
   comments are not compared.
 - **IP set and options.** `ipfilter-net0` holds the VM's static
   `ipconfig0` address only (a guest without one is refused), so the guest
@@ -1805,7 +1811,8 @@ guest; it is not an nftables policy in the VM.
   the same digest-guarded config PUT as the NIC flag. It tells `svc`, `vm
   verify`, `vm show` and `status` which guests to check without reading
   every VM's firewall. A fence that differs from the derived one (a new
-  service, a moved watchdog, `ssh-jump` added or removed with `vm set`, a
+  service, a moved watchdog, `ssh-jump` or `fence-internet` added or
+  removed with `vm set`, a
   rule edited by hand) is **drift**: shown, never repaired silently; `vm
   fence VM` converges it.
 - **Per-guest exceptions live in the config**, never in one-off flags, so
