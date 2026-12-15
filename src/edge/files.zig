@@ -212,6 +212,10 @@ pub const cloudflared_unit = header ++
     \\
 ;
 
+/// The wildcard certificate's key: ECDSA P-384, the interim strength for
+/// authentication until post-quantum certificates exist.
+pub const key_type = "p384";
+
 /// The wildcard site; service routes are imported from
 /// `/etc/caddy/services/*.caddy` (written by `artoo svc`).
 /// Caddy's own propagation check would query Cloudflare's nameservers
@@ -227,6 +231,7 @@ pub fn caddyfile(a: Allocator, apps_domain: []const u8) ![]const u8 {
         \\
         \\*.{s} {{
         \\    tls {{
+        \\        key_type p384
         \\        dns cloudflare {{env.CF_API_TOKEN}}
         \\        propagation_delay 60s
         \\        propagation_timeout -1
@@ -395,7 +400,9 @@ test "the Caddy unit never prints its environment; the key is Cloudflare's file"
     try testing.expect(std.mem.find(u8, caddy_unit, "--environ") == null);
     var a0 = std.heap.ArenaAllocator.init(testing.allocator);
     defer a0.deinit();
-    try testing.expect(std.mem.find(u8, try caddyfile(a0.allocator(), "apps.lab.example.com"), "propagation_timeout -1") != null);
+    const cf = try caddyfile(a0.allocator(), "apps.lab.example.com");
+    try testing.expect(std.mem.find(u8, cf, "propagation_timeout -1") != null);
+    try testing.expect(std.mem.find(u8, cf, "        key_type " ++ key_type ++ "\n") != null);
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     try testing.expectEqualStrings("1bd95f4082b320d541bee351560fc2765aa9f9cd8efa4c9e32135e63f252721d", try sha256Hex(arena.allocator(), cloudflare_key));

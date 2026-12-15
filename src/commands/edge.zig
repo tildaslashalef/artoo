@@ -875,7 +875,7 @@ const status_script =
     \\nft -j list counters table inet artoo_edge 2>/dev/null || echo '{}'
     \\echo '---'
     \\c=$(find /var/lib/caddy -name '*.crt' -path '*wildcard_*' 2>/dev/null | head -1)
-    \\if [ -n "$c" ]; then openssl x509 -noout -subject -enddate -in "$c" 2>/dev/null; else echo "nocert"; fi
+    \\if [ -n "$c" ]; then openssl x509 -noout -subject -enddate -in "$c" 2>/dev/null; openssl x509 -noout -text -in "$c" 2>/dev/null | sed -n 's/^ *ASN1 OID: /curve=/p' | head -1; else echo "nocert"; fi
     \\echo '---'
     \\systemctl is-active cloudflared 2>/dev/null || true
     \\echo '---'
@@ -925,8 +925,29 @@ pub const status = struct {
 /// The edge VM's checks, drop counters first (`edge status`, `status`).
 pub const Health = struct { vm: []const u8, checks: []const Check };
 
-/// openssl's `subject=CN=…` and `notAfter=Jan  8 18:56:24 2027 GMT` as
-/// `*.apps.… · expires 2027-01-08 (in 54d)`; anything else as it came.
+/// The certificate's key as named in `curve=<ASN1 OID>`: `ECDSA P-384`,
+/// `ECDSA P-256`, the OID itself for another curve, null without a curve
+/// (RSA, or openssl's text not read).
+fn certKey(raw: []const u8) ?[]const u8 {
+    var lines = std.mem.tokenizeScalar(u8, raw, '\n');
+    while (lines.next()) |line| {
+        const oid = std.mem.trim(u8, std.mem.cutPrefix(u8, line, "curve=") orelse continue, " ");
+        if (std.mem.eql(u8, oid, "secp384r1")) return "ECDSA P-384";
+        if (std.mem.eql(u8, oid, "prime256v1")) return "ECDSA P-256";
+        return oid;
+    }
+    return null;
+}
+
+/// Whether the served certificate has the key the Caddyfile asks for.
+fn certKeyWanted(raw: []const u8) bool {
+    const key = certKey(raw) orelse return false;
+    return std.mem.eql(u8, key, "ECDSA P-384");
+}
+
+/// openssl's `subject=CN=…`, `notAfter=Jan  8 18:56:24 2027 GMT` and
+/// `curve=secp384r1` as `*.apps.… · ECDSA P-384 · expires 2027-01-08 (in
+/// 54d)`; anything else as it came.
 fn certText(ctx: *Context, raw: []const u8) ![]const u8 {
     const a = ctx.arena;
     var subject: ?[]const u8 = null;
@@ -939,9 +960,11 @@ fn certText(ctx: *Context, raw: []const u8) ![]const u8 {
         } else if (std.mem.cutPrefix(u8, line, "notAfter=")) |rest| expires = opensslTime(a, rest);
     }
     const sub = subject orelse return k.clean(ctx, try std.mem.replaceOwned(u8, a, raw, "\n", "; "));
-    const t = expires orelse return k.clean(ctx, sub);
-    return std.fmt.allocPrint(a, "{s} {s} expires {f} (in {f})", .{
+    const key = certKey(raw) orelse "key type unknown";
+    const t = expires orelse return std.fmt.allocPrint(a, "{s} {s} {s}", .{ try k.clean(ctx, sub), ctx.ui.glyphs.dot, try k.clean(ctx, key) });
+    return std.fmt.allocPrint(a, "{s} {s} {s} {s} expires {f} (in {f})", .{
         try k.clean(ctx, sub),               ctx.ui.glyphs.dot,
+        try k.clean(ctx, key),               ctx.ui.glyphs.dot,
         ui.values.absolute(t, &ctx.ui.zone), ui.values.duration(@intCast(@max(t - ctx.ui.now, 0))),
     });
 }
@@ -992,7 +1015,18 @@ pub fn healthOf(ctx: *Context, c: *pve.Client, v: vms.Vm) !Health {
     try checks.append(a, .{ .name = "firewall", .status = if (st.nft_loaded and st.nft_enabled) .ok else .failed, .detail = if (st.nft_loaded) (if (st.nft_enabled) "loaded, enabled" else "loaded, not enabled at boot") else "not loaded" });
     const pinned = std.mem.eql(u8, st.caddy, files.caddy_version);
     try checks.append(a, .{ .name = "caddy", .status = if (pinned and st.caddy_module) .ok else .failed, .detail = try std.fmt.allocPrint(a, "{s}{s}, {s}", .{ st.caddy, if (st.caddy_module) " + cloudflare" else " (no cloudflare module)", if (st.caddy_active) "running" else "not running" }) });
-    try checks.append(a, .{ .name = "certificate", .status = if (std.mem.eql(u8, cert, "nocert")) .failed else .ok, .detail = if (std.mem.eql(u8, cert, "nocert")) (if (st.dns_secret) "not issued yet" else "needs 'artoo edge secret dns'") else try certText(ctx, cert) });
+    const no_cert = std.mem.eql(u8, cert, "nocert");
+    try checks.append(a, .{
+        .name = "certificate",
+        // A key other than the Caddyfile's stays until Caddy renews it.
+        .status = if (no_cert) .failed else if (certKeyWanted(cert)) .ok else .warning,
+        .detail = if (no_cert)
+            (if (st.dns_secret) "not issued yet" else "needs 'artoo edge secret dns'")
+        else if (certKeyWanted(cert))
+            try certText(ctx, cert)
+        else
+            try std.fmt.allocPrint(a, "{s} — not ECDSA P-384 yet; Caddy switches at its next renewal", .{try certText(ctx, cert)}),
+    });
     try checks.append(a, .{ .name = "cloudflared", .status = if (st.cloudflared) .ok else .failed, .detail = if (!st.cloudflared) "not installed" else if (std.mem.eql(u8, cfd, "active")) "connected (service active)" else "installed; tunnel not configured yet" });
     try checks.append(a, .{ .name = "tailscale removed", .status = if (st.tailscale) .failed else .ok, .detail = if (st.tailscale) "still installed" else "not installed" });
     try checks.append(a, .{ .name = "failed SSH (24 h)", .status = if (ssh_fail.len == 0 or std.mem.eql(u8, ssh_fail, "0")) .ok else .warning, .detail = if (ssh_fail.len == 0) "0" else try k.clean(ctx, ssh_fail) });
@@ -1151,6 +1185,12 @@ test "edge tunnel -y: creates the tunnel, token straight to the VM, never in the
 test "certificate detail: subject and expiry from openssl's output" {
     var a = std.heap.ArenaAllocator.init(testing.allocator);
     defer a.deinit();
+    try testing.expectEqualStrings("ECDSA P-384", certKey("subject=CN=*.apps.example.com\nnotAfter=Jan  8 18:56:24 2027 GMT\ncurve=secp384r1\n").?);
+    try testing.expectEqualStrings("ECDSA P-256", certKey("curve=prime256v1").?);
+    try testing.expectEqual(@as(?[]const u8, null), certKey("subject=CN=x\n"));
+    try testing.expect(certKeyWanted("curve=secp384r1"));
+    try testing.expect(!certKeyWanted("curve=prime256v1"));
+    try testing.expect(!certKeyWanted("subject=CN=x"));
     try testing.expectEqual(@as(?i64, 1799434584), opensslTime(a.allocator(), "Jan  8 18:56:24 2027 GMT"));
     try testing.expectEqual(@as(?i64, null), opensslTime(a.allocator(), "soon"));
 }

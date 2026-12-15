@@ -1146,7 +1146,12 @@ never backed up: `vm new --role edge` leaves it out of `backup.pool`
   removed afterwards. Version bumps are deliberate SPEC edits.
 - **Certificate:** one Let's Encrypt wildcard `*.apps.lab.example.com`
   via DNS-01 (`dns cloudflare {env.CF_API_TOKEN}`), never an individual
-  name (§9.6). Caddy's DNS propagation check is off
+  name (§9.6), with an **ECDSA P-384** key (`key_type p384`), the interim
+  strength for authentication until post-quantum certificates exist. Caddy
+  keeps a stored certificate until it renews it, so an edge set up before
+  P-384 keeps its P-256 certificate until then; `edge status` warns
+  meanwhile. Removing the stored certificate and restarting Caddy makes it
+  request a P-384 one at once. Caddy's DNS propagation check is off
   (`propagation_timeout -1`, `propagation_delay 60s`): it queries the
   zone's nameservers directly, which the egress policy forbids. The site
   is served with HSTS and no `Server` header. The token is the edge's
@@ -1215,7 +1220,7 @@ never backed up: `vm new --role edge` leaves it out of `backup.pool`
      towards Proxmox or UniFi first (sign of compromise), with failed SSH
      logins and pending reboots. Caddy logs JSON, rotated.
 - **`artoo edge status`** (read-only): drop counters towards Proxmox and
-  UniFi first, then Caddy version and modules (against the pin), the certificate's names and expiry, cloudflared connection
+  UniFi first, then Caddy version and modules (against the pin), the certificate's names, key type (a warning while it is not ECDSA P-384) and expiry, cloudflared connection
   state, both firewalls loaded, failed SSH logins, pending reboot.
 - **Live acceptance:** from `bespin`, Proxmox's `:8006`/`:22`, UniFi's
   `:443` and the workstation time out (the drop counters register them)
