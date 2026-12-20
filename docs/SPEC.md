@@ -3569,19 +3569,22 @@ copies it, and copies it again after it changes.
 | Profile path | Guest path |
 | --- | --- |
 | `tiers.json` | `~/.agents/tiers.json` (must be a JSON object) |
-| `rules/AGENTS.md` | `~/.claude/CLAUDE.md`, `~/.gemini/config/AGENTS.md` |
+| `rules/AGENTS.md` | `~/.claude/CLAUDE.md`, `~/.gemini/config/AGENTS.md`, `~/.pi/agent/AGENTS.md` |
 | `skills/NAME/**` | `~/.agents/skills/NAME/**`, `~/.claude/skills/NAME/**` (`agy` and pi read `~/.agents/skills`, Claude Code needs its own; `skills/rex` is skipped: `rex skill setup` owns it) |
 | `claude/settings.json` | merged into `~/.claude/settings.json` |
 | `claude/**` (other files; a top-level `claude/README.md` skipped) | `~/.claude/**` |
 | `agy/settings.json` | merged into `~/.gemini/antigravity-cli/settings.json` |
 | `agy/hooks.json` | merged into `~/.gemini/config/hooks.json` |
 | `agy/**` (other files) | `~/.gemini/config/**` |
+| `pi/settings.json` | merged into `~/.pi/agent/settings.json` |
+| `pi/**` (other files) | `~/.pi/agent/**` |
 
 Anything else in the directory (a `README.md`, `.git/`, `.DS_Store`) is
 ignored. A guest path under `~/.claude` is written only when `claude`
-is on the guest user's PATH, and one under `~/.gemini` only when `agy`
-is; otherwise it is neither written nor counted in `rex status` or
-`vm verify` (a file artoo wrote there before stays in the manifest).
+is on the guest user's PATH, one under `~/.gemini` only when `agy` is,
+and one under `~/.pi` only when `pi` is; otherwise it is neither written
+nor counted in `rex status` or `vm verify` (a file artoo wrote there
+before stays in the manifest).
 The `~/.agents` paths are shared by every agent and are always
 written. The permission kind follows which agents are there on its own
 terms (§18.3 step 9).

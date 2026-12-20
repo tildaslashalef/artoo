@@ -41,6 +41,7 @@ pub const Merge = enum {
     claude_settings,
     agy_settings,
     agy_hooks,
+    pi_settings,
 
     /// Home-relative guest path.
     pub fn target(m: Merge) []const u8 {
@@ -48,6 +49,7 @@ pub const Merge = enum {
             .claude_settings => ".claude/settings.json",
             .agy_settings => ".gemini/antigravity-cli/settings.json",
             .agy_hooks => ".gemini/config/hooks.json",
+            .pi_settings => ".pi/agent/settings.json",
         };
     }
 };
@@ -57,11 +59,13 @@ pub const Merge = enum {
 pub const Agent = enum {
     claude,
     agy,
+    pi,
 
     /// The agent owning home-relative `target`, if any.
     pub fn of(target: []const u8) ?Agent {
         if (std.mem.startsWith(u8, target, ".claude/")) return .claude;
         if (std.mem.startsWith(u8, target, ".gemini/")) return .agy;
+        if (std.mem.startsWith(u8, target, ".pi/")) return .pi;
         return null;
     }
 };
@@ -170,6 +174,8 @@ const Mapping = union(enum) {
     claude: []const u8,
     /// agy/** other than the merged files (the path below agy/).
     agy: []const u8,
+    /// pi/** other than settings.json (the path below pi/).
+    pi: []const u8,
     merge: Merge,
 };
 
@@ -205,7 +211,7 @@ const Builder = struct {
                 else => b.refuse(e.path, "not a regular file", .{}),
             };
         }
-        const area = for ([_][]const u8{ "rules", "skills", "claude", "agy" }) |x| {
+        const area = for ([_][]const u8{ "rules", "skills", "claude", "agy", "pi" }) |x| {
             if (std.mem.eql(u8, top, x)) break true;
         } else false;
         if (!area) return .skip;
@@ -227,9 +233,13 @@ const Builder = struct {
                 if (n == 2 and std.mem.eql(u8, name, "settings.json")) break :blk .{ .merge = .claude_settings };
                 break :blk .{ .claude = rest };
             }
-            if (n == 2 and std.mem.eql(u8, name, "settings.json")) break :blk .{ .merge = .agy_settings };
-            if (n == 2 and std.mem.eql(u8, name, "hooks.json")) break :blk .{ .merge = .agy_hooks };
-            break :blk .{ .agy = rest };
+            if (std.mem.eql(u8, top, "agy")) {
+                if (n == 2 and std.mem.eql(u8, name, "settings.json")) break :blk .{ .merge = .agy_settings };
+                if (n == 2 and std.mem.eql(u8, name, "hooks.json")) break :blk .{ .merge = .agy_hooks };
+                break :blk .{ .agy = rest };
+            }
+            if (n == 2 and std.mem.eql(u8, name, "settings.json")) break :blk .{ .merge = .pi_settings };
+            break :blk .{ .pi = rest };
         };
         switch (e.kind) {
             .directory => return if (mapped == null or mapped.? != .rules) .enter else b.refuse(e.path, "not a regular file", .{}),
@@ -283,6 +293,7 @@ const Builder = struct {
             .rules => {
                 try b.put(base, ".claude/CLAUDE.md");
                 try b.put(base, ".gemini/config/AGENTS.md");
+                try b.put(base, ".pi/agent/AGENTS.md");
             },
             .skill => |rest| {
                 // agy and pi both read the cross-tool ~/.agents/skills; only
@@ -292,6 +303,7 @@ const Builder = struct {
             },
             .claude => |rest| try b.put(base, try std.fmt.allocPrint(a, ".claude/{s}", .{rest})),
             .agy => |rest| try b.put(base, try std.fmt.allocPrint(a, ".gemini/config/{s}", .{rest})),
+            .pi => |rest| try b.put(base, try std.fmt.allocPrint(a, ".pi/agent/{s}", .{rest})),
             .merge => |mg| {
                 const v = std.json.parseFromSliceLeaky(Value, a, content, .{ .parse_numbers = false }) catch
                     return b.refuse(path, "not valid JSON", .{});
@@ -347,6 +359,7 @@ pub const Guest = struct {
     /// On the guest user's PATH.
     claude: bool = false,
     agy: bool = false,
+    pi: bool = false,
     /// Home-relative target → sha256 hex, "-" absent, "?" not a regular file.
     hashes: std.StringHashMapUnmanaged([]const u8) = .empty,
     /// The manifest's files ("~/.claude/CLAUDE.md" → sha256).
@@ -357,6 +370,7 @@ pub const Guest = struct {
     claude_settings: ?[]const u8 = null,
     agy_settings: ?[]const u8 = null,
     agy_hooks: ?[]const u8 = null,
+    pi_settings: ?[]const u8 = null,
     /// `~/.config/fish/conf.d/artoo-agents.fish` (null: absent).
     fish: ?[]const u8 = null,
     /// Names of the private keys in `~/.ssh` (never their contents).
@@ -367,6 +381,7 @@ pub const Guest = struct {
         return switch (ag) {
             .claude => g.claude,
             .agy => g.agy,
+            .pi => g.pi,
         };
     }
 
@@ -375,6 +390,7 @@ pub const Guest = struct {
             .claude_settings => g.claude_settings,
             .agy_settings => g.agy_settings,
             .agy_hooks => g.agy_hooks,
+            .pi_settings => g.pi_settings,
         };
     }
 };
@@ -391,7 +407,7 @@ pub fn probeScript(a: Allocator, user: []const u8) ![]const u8 {
         \\[ -n "$h" ] || {{ echo "no home for the guest user" >&2; exit 3; }}
         \\b() {{ if [ -f "$1" ]; then printf '"'; base64 -w0 < "$1" | tr -d '\n'; printf '"'; else printf null; fi; }}
         \\hs() {{ if [ -f "$1" ]; then sha256sum < "$1" | cut -d' ' -f1 | tr -d '\n'; elif [ -e "$1" ] || [ -L "$1" ]; then printf '%s' '?'; else printf '%s' -; fi; }}
-        \\found=$(for x in claude agy; do command -v "$x" >/dev/null 2>&1 && echo "$x"; done | tr '\n' ' ')
+        \\found=$(for x in claude agy pi; do command -v "$x" >/dev/null 2>&1 && echo "$x"; done | tr '\n' ' ')
         \\printf '{{"home":"%s","agents":"%s","hashes":[' "$(printf %s "$h" | base64 -w0)" "$found"
         \\sep=
         \\for p in "$@"; do printf '%s"%s"' "$sep" "$(hs "$h/$p")"; sep=,; done
@@ -399,6 +415,7 @@ pub fn probeScript(a: Allocator, user: []const u8) ![]const u8 {
         \\printf ',"claude_settings":'; b "$h/{s}"
         \\printf ',"agy_settings":'; b "$h/{s}"
         \\printf ',"agy_hooks":'; b "$h/{s}"
+        \\printf ',"pi_settings":'; b "$h/{s}"
         \\printf ',"fish":'; b "$h/{s}"
         \\keys=
         \\for f in "$h"/.ssh/*; do
@@ -408,7 +425,7 @@ pub fn probeScript(a: Allocator, user: []const u8) ![]const u8 {
         \\done
         \\printf ',"ssh_keys":"%s"}}\n' "$(printf %s "$keys" | base64 -w0)"
         \\
-    , .{ manifest_path, Merge.claude_settings.target(), Merge.agy_settings.target(), Merge.agy_hooks.target(), permissions.fish_path });
+    , .{ manifest_path, Merge.claude_settings.target(), Merge.agy_settings.target(), Merge.agy_hooks.target(), Merge.pi_settings.target(), permissions.fish_path });
     return std.fmt.allocPrint(a, "{s} sh \"$@\"", .{try guest_mod.asUser(a, user, inner)});
 }
 
@@ -445,6 +462,7 @@ pub fn parseProbe(a: Allocator, out: []const u8, paths: []const []const u8) !Gue
     while (words.next()) |w| {
         if (std.mem.eql(u8, w, "claude")) g.claude = true;
         if (std.mem.eql(u8, w, "agy")) g.agy = true;
+        if (std.mem.eql(u8, w, "pi")) g.pi = true;
     }
     const hashes = o.get("hashes") orelse return error.BadProbe;
     if (hashes != .array or hashes.array.items.len != paths.len) return error.BadProbe;
@@ -456,6 +474,7 @@ pub fn parseProbe(a: Allocator, out: []const u8, paths: []const []const u8) !Gue
     g.claude_settings = try optB64(a, o, "claude_settings");
     g.agy_settings = try optB64(a, o, "agy_settings");
     g.agy_hooks = try optB64(a, o, "agy_hooks");
+    g.pi_settings = try optB64(a, o, "pi_settings");
     g.fish = try optB64(a, o, "fish");
     if (g.manifest_raw) |raw| g.manifest = try parseManifest(a, raw);
     var keys: std.ArrayList([]const u8) = .empty;
@@ -1095,6 +1114,8 @@ test "load: maps the layout, keeps the executable bit, ignores the rest and skip
     try mkfile(d, "agy/settings.json", "{}");
     try mkfile(d, "agy/hooks.json", "{\"mine\":{\"Stop\":[]}}");
     try mkfile(d, "agy/extra.md", "extra\n");
+    try mkfile(d, "pi/settings.json", "{\"enabledModels\":[\"opencode-go/*\"]}");
+    try mkfile(d, "pi/extra.md", "extra pi\n");
 
     const p = try load(&ctx, try tmpPath(a, &t));
     var targets: std.ArrayList(u8) = .empty;
@@ -1112,9 +1133,12 @@ test "load: maps the layout, keeps the executable bit, ignores the rest and skip
         \\0644 .gemini/config/AGENTS.md agy
         \\0644 .gemini/config/extra.md agy
         \\0644 .gemini/config/hooks.json agy merge
+        \\0644 .pi/agent/AGENTS.md pi
+        \\0644 .pi/agent/extra.md pi
+        \\0644 .pi/agent/settings.json pi merge
         \\
     , targets.items);
-    try testing.expectEqual(@as(usize, 9), p.files);
+    try testing.expectEqual(@as(usize, 11), p.files);
     try testing.expectEqualStrings("{\"version\":1}\n", findEntry(p, ".agents/tiers.json").?.content);
     try testing.expectEqualStrings("# Rules\n", findEntry(p, ".claude/CLAUDE.md").?.content);
     try testing.expectEqualStrings("skills/demo/scripts/run.sh", findEntry(p, ".claude/skills/demo/scripts/run.sh").?.source);
@@ -1551,14 +1575,70 @@ test "plan and checksFrom: files for an agent the guest lacks are neither writte
     try testing.expectEqualStrings("1 of 6 files current; behind the profile: ~/.claude/CLAUDE.md, ~/.claude/settings.json, ~/.claude/skills/demo/SKILL.md, ~/.claude/skills/demo/run.sh, ~/.claude/agents/a.md ('artoo rex setup')", behind[0].detail);
 }
 
+test "plan: pi files only where pi is on the PATH, its settings merged" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var list: std.ArrayList(Entry) = .empty;
+    try list.appendSlice(a, &.{
+        .{ .source = "rules/AGENTS.md", .target = ".pi/agent/AGENTS.md", .content = "rules\n" },
+        .{ .source = "pi/settings.json", .target = ".pi/agent/settings.json", .content = "{\"enabledModels\":[\"opencode-go/*\"],\"$schema\":\"https://pi.dev/schemas/settings.schema.json\"}", .merge = .pi_settings },
+        .{ .source = "pi/extra.md", .target = ".pi/agent/extra.md", .content = "extra\n" },
+    });
+    const prof: Profile = .{ .dir = "/tmp/profile", .entries = list.items, .files = 3, .bytes = 0 };
+    try testing.expectEqual(Agent.pi, Agent.of(".pi/agent/settings.json").?);
+    try testing.expect(Agent.of(".agents/skills/demo/SKILL.md") == null);
+
+    // No pi on the guest: nothing is written and nothing counts.
+    const bare: Guest = .{ .home = "/home/hoth" };
+    const p0 = try plan(a, prof, bare, .trusted_reach, false);
+    try testing.expectEqual(@as(usize, 0), p0.writes.len);
+    try testing.expectEqual(@as(usize, 0), p0.current);
+    try testing.expectEqual(@as(usize, 0), p0.dropped.len);
+
+    // pi on the PATH: rules, extra file and the merge, then the manifest.
+    var g: Guest = .{ .home = "/home/hoth", .pi = true };
+    try g.hashes.put(a, ".pi/agent/extra.md", "-");
+    try g.hashes.put(a, ".pi/agent/AGENTS.md", "-");
+    const p1 = try plan(a, prof, g, .trusted_reach, false);
+    var names: std.ArrayList(u8) = .empty;
+    for (p1.writes) |w| try names.print(a, "{s} {s}\n", .{ w.target, w.why });
+    try testing.expectEqualStrings(
+        \\.pi/agent/AGENTS.md new
+        \\.pi/agent/settings.json new, from the profile
+        \\.pi/agent/extra.md new
+        \\.config/artoo/agent-profile.json records what artoo wrote
+        \\
+    , names.items);
+
+    // An existing guest settings file keeps its keys; arrays join, profile first.
+    var g2: Guest = .{ .home = "/home/hoth", .pi = true };
+    g2.pi_settings = "{\"lastChangelogVersion\":\"1.10.0\",\"enabledModels\":[\"other/*\"]}";
+    const p2 = try plan(a, prof, g2, .trusted_reach, false);
+    var merged: []const u8 = "";
+    for (p2.writes) |w| {
+        if (std.mem.eql(u8, w.target, ".pi/agent/settings.json")) merged = w.content;
+    }
+    try testing.expect(std.mem.find(u8, merged, "lastChangelogVersion") != null and std.mem.find(u8, merged, "1.10.0") != null);
+    const want_pos = std.mem.indexOf(u8, merged, "opencode-go/*").?;
+    const other_pos = std.mem.indexOf(u8, merged, "other/*").?;
+    try testing.expect(want_pos < other_pos);
+    // The same guest again after the write: the merge is current.
+    var g3 = g2;
+    g3.pi_settings = merged;
+    const p3 = try plan(a, prof, g3, .trusted_reach, false);
+    for (p3.writes) |w| try testing.expect(!std.mem.eql(u8, w.target, ".pi/agent/settings.json"));
+}
+
 test "parseProbe: base64 fields, hashes in order, private key names" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const out = try probeOut(a, .{ .agents = "claude agy ", .hashes = &.{ "abc", "-" }, .claude_settings = "{\"model\":\"opus\"}", .keys = "id_ed25519\ndeploy\n", .manifest = "{\"files\":{\"~/.claude/CLAUDE.md\":\"abc\"}}" });
+    const out = try probeOut(a, .{ .agents = "claude agy pi ", .hashes = &.{ "abc", "-" }, .claude_settings = "{\"model\":\"opus\"}", .pi_settings = "{\"enabledModels\":[\"opencode-go/*\"]}", .keys = "id_ed25519\ndeploy\n", .manifest = "{\"files\":{\"~/.claude/CLAUDE.md\":\"abc\"}}" });
     const g = try parseProbe(a, out, &.{ ".claude/CLAUDE.md", ".claude/agents/a.md" });
     try testing.expectEqualStrings("/home/naboo", g.home);
-    try testing.expect(g.claude and g.agy);
+    try testing.expect(g.claude and g.agy and g.pi);
+    try testing.expectEqualStrings("{\"enabledModels\":[\"opencode-go/*\"]}", g.pi_settings.?);
     try testing.expectEqualStrings("-", g.hashes.get(".claude/agents/a.md").?);
     try testing.expectEqualStrings("{\"model\":\"opus\"}", g.claude_settings.?);
     try testing.expect(g.agy_hooks == null and g.fish == null);
@@ -1574,6 +1654,7 @@ pub const ProbeFixture = struct {
     hashes: []const []const u8 = &.{},
     manifest: ?[]const u8 = null,
     claude_settings: ?[]const u8 = null,
+    pi_settings: ?[]const u8 = null,
     fish: ?[]const u8 = null,
     keys: []const u8 = "",
 };
@@ -1594,7 +1675,9 @@ pub fn probeOut(a: Allocator, f: ProbeFixture) ![]const u8 {
     if (f.manifest) |m| try s.print(a, "\"{s}\"", .{try b64(a, m)}) else try s.appendSlice(a, "null");
     try s.appendSlice(a, ",\"claude_settings\":");
     if (f.claude_settings) |m| try s.print(a, "\"{s}\"", .{try b64(a, m)}) else try s.appendSlice(a, "null");
-    try s.appendSlice(a, ",\"agy_settings\":null,\"agy_hooks\":null,\"fish\":");
+    try s.appendSlice(a, ",\"agy_settings\":null,\"agy_hooks\":null,\"pi_settings\":");
+    if (f.pi_settings) |m| try s.print(a, "\"{s}\"", .{try b64(a, m)}) else try s.appendSlice(a, "null");
+    try s.appendSlice(a, ",\"fish\":");
     if (f.fish) |m| try s.print(a, "\"{s}\"", .{try b64(a, m)}) else try s.appendSlice(a, "null");
     try s.print(a, ",\"ssh_keys\":\"{s}\"}}\n", .{try b64(a, f.keys)});
     return s.items;
@@ -1604,7 +1687,7 @@ test "probeScript: runs as the user and reads only the named files" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const s = try probeScript(arena.allocator(), "naboo");
-    for ([_][]const u8{ "u=naboo;", "runuser -u \"$u\"", "command -v", ".config/artoo/agent-profile.json", ".claude/settings.json", ".gemini/antigravity-cli/settings.json", ".gemini/config/hooks.json", ".config/fish/conf.d/artoo-agents.fish", "PRIVATE KEY", "basename" }) |want|
+    for ([_][]const u8{ "u=naboo;", "runuser -u \"$u\"", "command -v", ".config/artoo/agent-profile.json", ".claude/settings.json", ".gemini/antigravity-cli/settings.json", ".gemini/config/hooks.json", ".pi/agent/settings.json", ".config/fish/conf.d/artoo-agents.fish", "PRIVATE KEY", "basename" }) |want|
         try testing.expect(std.mem.find(u8, s, want) != null);
     for ([_][]const u8{ ".credentials.json", ".claude.json" }) |never| try testing.expect(std.mem.find(u8, s, never) == null);
 }
