@@ -3570,7 +3570,7 @@ copies it, and copies it again after it changes.
 | --- | --- |
 | `tiers.json` | `~/.agents/tiers.json` (must be a JSON object) |
 | `rules/AGENTS.md` | `~/.claude/CLAUDE.md`, `~/.gemini/config/AGENTS.md` |
-| `skills/NAME/**` | `~/.agents/skills/NAME/**`, `~/.claude/skills/NAME/**`, `~/.gemini/config/skills/NAME/**` (`skills/rex` is skipped: `rex skill setup` owns it) |
+| `skills/NAME/**` | `~/.agents/skills/NAME/**`, `~/.claude/skills/NAME/**` (`agy` and pi read `~/.agents/skills`, Claude Code needs its own; `skills/rex` is skipped: `rex skill setup` owns it) |
 | `claude/settings.json` | merged into `~/.claude/settings.json` |
 | `claude/**` (other files; a top-level `claude/README.md` skipped) | `~/.claude/**` |
 | `agy/settings.json` | merged into `~/.gemini/antigravity-cli/settings.json` |

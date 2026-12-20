@@ -285,9 +285,10 @@ const Builder = struct {
                 try b.put(base, ".gemini/config/AGENTS.md");
             },
             .skill => |rest| {
+                // agy and pi both read the cross-tool ~/.agents/skills; only
+                // Claude Code needs its own copy.
                 try b.put(base, try std.fmt.allocPrint(a, ".agents/skills/{s}", .{rest}));
                 try b.put(base, try std.fmt.allocPrint(a, ".claude/skills/{s}", .{rest}));
-                try b.put(base, try std.fmt.allocPrint(a, ".gemini/config/skills/{s}", .{rest}));
             },
             .claude => |rest| try b.put(base, try std.fmt.allocPrint(a, ".claude/{s}", .{rest})),
             .agy => |rest| try b.put(base, try std.fmt.allocPrint(a, ".gemini/config/{s}", .{rest})),
@@ -1111,8 +1112,6 @@ test "load: maps the layout, keeps the executable bit, ignores the rest and skip
         \\0644 .gemini/config/AGENTS.md agy
         \\0644 .gemini/config/extra.md agy
         \\0644 .gemini/config/hooks.json agy merge
-        \\0644 .gemini/config/skills/demo/SKILL.md agy
-        \\0755 .gemini/config/skills/demo/scripts/run.sh agy
         \\
     , targets.items);
     try testing.expectEqual(@as(usize, 9), p.files);
