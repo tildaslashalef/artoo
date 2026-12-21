@@ -71,6 +71,9 @@ pub const Context = struct {
         /// The moment relative times ("3d ago") are measured from (Unix
         /// seconds), so a fixture's fixed dates read the same on any day.
         clock: ?i64 = null,
+        /// The name of the machine artoo runs on, so a guest in a fixture
+        /// never matches the one the tests run on.
+        hostname: ?[]const u8 = null,
     };
 
     pub const Update = struct {

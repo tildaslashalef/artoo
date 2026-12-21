@@ -85,7 +85,7 @@ pub const RebootPendingOp = struct {
     pub fn read(op: *RebootPendingOp, ctx: *Context) !void {
         const a = ctx.arena;
         var host_buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
-        const here = shortName(std.posix.gethostname(&host_buf) catch "");
+        const here = shortName(ctx.test_hooks.hostname orelse std.posix.gethostname(&host_buf) catch "");
         var todo: std.ArrayList(Guest) = .empty;
         var not_needed: std.ArrayList([]const u8) = .empty;
         var own_run: std.ArrayList([]const u8) = .empty;
@@ -520,6 +520,31 @@ test "vm reboot --pending: a refused reboot was not sent and counts itself; an a
     try expectAll(g.h.stdout(), &.{"reboot naboo     unknown  may have been sent: Proxmox answered 502"});
     try expectAll(g.h.stderr(), &.{ "artoo: the reboot of naboo was sent, outcome unknown (Proxmox answered 502", "check 'artoo vm verify naboo' before running again; 1 guest after it not rebooted\n" });
     try testing.expectEqual(@as(usize, 0), g.srv.unused());
+}
+
+test "vm reboot --pending: the guest artoo runs on is named, never rebooted" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const yes = try execStatus(arena.allocator(), 0, "yes\nlinux-base\n");
+    var g: testkit.Gateway = undefined;
+    try g.init(&[_]B{
+        ans("{\"data\":[{\"vmid\":205,\"name\":\"naboo\",\"status\":\"running\",\"tags\":\"artoo\"},{\"vmid\":207,\"name\":\"tatooine\",\"status\":\"running\",\"tags\":\"artoo\"}]}"),
+        ans(ping),
+        ans(pid),
+        ans(yes),
+        ans(ping),
+        ans(pid),
+        ans(yes),
+    });
+    defer g.deinit();
+    g.h.hooks.hostname = "Naboo.home.arpa";
+    const root = cli.group("artoo", "t", &.{@import("vm.zig").group});
+    try testing.expectEqual(Exit.ok, g.h.run(&root, "vm reboot --pending -n"));
+    try testing.expectEqual(@as(usize, 0), g.srv.unused());
+    try expectAll(g.h.stdout(), &.{
+        "Change    tatooine  running → rebooted (linux-base)\n",
+        "naboo (artoo runs here: reboot it last, on its own; linux-base)",
+    });
 }
 
 test "vm reboot VM: one VM still reboots as before" {

@@ -52,6 +52,9 @@ pub const Harness = struct {
     pub fn runArgs(h: *Harness, root: *const cli.Command, args: []const []const u8) Exit {
         h.out.clearRetainingCapacity();
         h.err.clearRetainingCapacity();
+        // Never the real name: a guest in a fixture may share it.
+        var hooks = h.hooks;
+        if (hooks.hostname == null) hooks.hostname = "workstation";
         return dispatch.run(.{
             .arena = h.arena.allocator(),
             .gpa = testing.allocator,
@@ -63,7 +66,7 @@ pub const Harness = struct {
             .err_file = h.devnull,
             .input = h.input,
             .store = h.store,
-            .test_hooks = h.hooks,
+            .test_hooks = hooks,
         }, root, args);
     }
 
