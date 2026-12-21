@@ -1,13 +1,11 @@
 # artoo CI (AGENTS.md, Git): the same checks as `make test` on Linux and
-# macOS, plus a native release build. Runs on pull requests, and on pushes
-# to `main`: a branch can also land as a local fast-forward of `main`, which
-# no pull request checked, so the push itself is checked.
-# "Run workflow" (workflow_dispatch) runs it by hand on any branch.
+# macOS, plus a native release build. Runs on pull requests only: a branch
+# landed as a local fast-forward of `main` passed `make test` first.
+# "Run workflow" (workflow_dispatch) runs it by hand on any branch, and on
+# `main` before a release (docs/RELEASING.md): release.yml tests on macOS only.
 name: ci
 
 on:
-  push:
-    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -43,10 +41,8 @@ jobs:
       - name: No attribution
         if: github.event_name != 'workflow_dispatch'
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          # A push that created the branch has no usable base: nothing to compare.
-          if ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then exit 0; fi
           if git log --format=%B "$BASE"..HEAD | grep -qiE '^[[:space:]]*(co-authored-by:|generated with)'; then
             echo "a commit carries attribution (Co-Authored-By or Generated with); see AGENTS.md" >&2
             exit 1
