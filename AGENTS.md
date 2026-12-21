@@ -135,9 +135,10 @@ exists.
     `make test` passes on the rebased tip, then `main` is fast-forwarded
     to it (`git merge --ff-only`) and pushed, and the branch is deleted
     here and on GitHub. No pull request is opened and CI does not run on
-    the push: `make test` is the check. CI is run by hand on `main`
-    before a release (docs/RELEASING.md), and for a change that may
-    behave differently on Linux (`gh workflow run ci.yml`).
+    the push: `make test` is the check. `make test-linux` (the tests
+    on a Linux machine) runs before a release (docs/RELEASING.md), and
+    for a change that may behave differently on Linux; without such a
+    machine, `gh workflow run ci.yml` does it.
 
   Either way each commit keeps its own message and `main` stays linear;
   the ruleset refuses force pushes and merge commits.

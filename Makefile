@@ -3,6 +3,8 @@
 #   make            debug build
 #   make test       offline tests + zig fmt --check + Linux cross-builds
 #                   + leak-check (private terms, when the list exists)
+#   make test-linux the tests on a Linux machine, through an untracked
+#                   scripts/local/test-linux.sh of your own
 #   make leak-check private words from ../homelab/private-terms
 #   make install    ReleaseSafe build → ~/.local/bin/artoo + fish completion
 #                   (COMPLETION=zsh|bash|none to change or skip it); on a Mac
@@ -29,13 +31,19 @@ SIGN_ID := $(shell security find-identity -p codesigning 2>/dev/null | awk '/"Ap
 SIGN    := $(if $(SIGN_ID),codesign --force --identifier artoo --sign $(SIGN_ID),true)
 
 .DEFAULT_GOAL := build
-.PHONY: build test fmt install run clean leak-check hooks
+.PHONY: build test test-linux fmt install run clean leak-check hooks
 
 build:
 	@$(ZIG) build
 
 test: leak-check
 	@$(ZIG) build test fmt cross
+
+# `make test` only compiles for Linux; this runs the tests there. The
+# script names a machine of one lab, so it stays out of the repository.
+test-linux:
+	@test -x scripts/local/test-linux.sh || { echo "test-linux: write scripts/local/test-linux.sh (untracked): copy the tree to a Linux machine and run 'zig build test fmt' there; or 'gh workflow run ci.yml'" >&2; exit 1; }
+	@scripts/local/test-linux.sh
 
 leak-check:
 	@scripts/leak-check.sh

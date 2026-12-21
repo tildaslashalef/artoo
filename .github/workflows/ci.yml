@@ -1,8 +1,8 @@
 # artoo CI (AGENTS.md, Git): the same checks as `make test` on Linux and
 # macOS, plus a native release build. Runs on pull requests only: a branch
 # landed as a local fast-forward of `main` passed `make test` first.
-# "Run workflow" (workflow_dispatch) runs it by hand on any branch, and on
-# `main` before a release (docs/RELEASING.md): release.yml tests on macOS only.
+# "Run workflow" (workflow_dispatch) runs it by hand on any branch:
+# the tests on Linux for whoever has no machine for `make test-linux`.
 name: ci
 
 on:

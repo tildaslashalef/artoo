@@ -68,15 +68,16 @@ For version `X.Y.Z` (example `1.2.0`):
 
 1. **Check `main`.** It is current and `make test` passes on it. CI does
    not run on pushes to `main` and the release workflow tests on macOS
-   only, so run CI by hand on `main` and wait for it to pass (`gh run
-   watch`): it is the one that runs the tests on Linux. List the changes
-   and confirm the bump (§1):
+   only, so `make test-linux` must pass too: it runs the tests on a
+   Linux machine. Without one, run CI by hand on `main` (`gh workflow run
+   ci.yml --ref main`) and wait for it to pass. List the changes and
+   confirm the bump (§1):
 
    ```console
    git switch main && git pull --ff-only
    git log "$(git describe --abbrev=0 --match 'v[0-9]*')"..HEAD --oneline
    make test
-   gh workflow run ci.yml --ref main
+   make test-linux
    ```
 
 2. **Tag** `main`'s HEAD — annotated, never lightweight (`git describe`
