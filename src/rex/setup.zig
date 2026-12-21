@@ -83,6 +83,63 @@ const refresh_script =
 
 const terminfo_script = "HOME=/root REX_AUTOSTART=0 /usr/bin/rex --autostart=false terminfo setup --system >/dev/null";
 
+/// A coding agent every guest with Rex gets, from its vendor's installer
+/// (signing in stays the operator's). An agent already on the guest user's
+/// PATH is never touched: each updates itself.
+pub const Installer = struct {
+    kind: Kind,
+    /// The plan's and the ledger's word.
+    label: []const u8,
+    /// The command it puts on the PATH.
+    bin: []const u8,
+    /// The installer script, without its scheme (always https).
+    url: []const u8,
+    /// The shell the vendor names for it.
+    shell: []const u8,
+};
+
+pub const installers = [_]Installer{
+    .{ .kind = .claude, .label = "Claude Code", .bin = "claude", .url = "claude.ai/install.sh", .shell = "bash" },
+    .{ .kind = .pi, .label = "pi", .bin = "pi", .url = "pi.dev/install.sh", .shell = "sh" },
+    .{ .kind = .agy, .label = "agy", .bin = "agy", .url = "antigravity.google/cli/install.sh", .shell = "bash" },
+};
+
+pub fn installerOf(kind: Kind) ?Installer {
+    for (installers) |x| if (x.kind == kind) return x;
+    return null;
+}
+
+/// pi needs Node.js 22.19 or newer with npm, and its installer fetches
+/// them only when it can ask on a terminal: Ubuntu's packages, unless
+/// what is there is enough.
+const node_script =
+    \\set -eu
+    \\if command -v npm >/dev/null 2>&1 && node -e 'const [a, b] = process.versions.node.split(".").map(Number); process.exit(a > 22 || (a === 22 && b >= 19) ? 0 : 1)' >/dev/null 2>&1; then exit 0; fi
+    \\export DEBIAN_FRONTEND=noninteractive
+    \\apt-get update -q -o DPkg::Lock::Timeout=300 >/dev/null
+    \\apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=300 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold nodejs npm >/dev/null
+    \\
+;
+
+/// As the guest user: the installer is downloaded whole before it runs (a
+/// cut-off download never runs), without a terminal, its output kept off
+/// the agent's channel but for the last line of a failure.
+pub fn installerScript(a: Allocator, x: Installer) ![]const u8 {
+    return std.fmt.allocPrint(a,
+        \\set -eu
+        \\cd "$HOME"
+        \\t=$(mktemp -d)
+        \\trap 'rm -rf "$t"' EXIT
+        \\curl -fsSL --proto =https --retry 3 --max-time 120 -o "$t/install.sh" https://{[url]s}
+        \\if ! {[shell]s} "$t/install.sh" </dev/null >"$t/log" 2>&1; then
+        \\  tr -cd '\11\12\40-\176' <"$t/log" | grep -v '^[[:space:]]*$' | tail -n 1 >&2
+        \\  exit 1
+        \\fi
+        \\command -v {[bin]s} >/dev/null 2>&1 || {{ echo "its installer ended, but {[bin]s} is not on the PATH" >&2; exit 1; }}
+        \\
+    , .{ .url = x.url, .shell = x.shell, .bin = x.bin });
+}
+
 const install_timeout_ms = 15 * 60 * 1000;
 const step_timeout_ms = 2 * 60 * 1000;
 
@@ -116,6 +173,7 @@ const probe_user =
     \\  ;;
     \\esac
     \\echo "claude $(command -v claude 2>/dev/null)"
+    \\echo "pi $(command -v pi 2>/dev/null)"
     \\echo "agy $(command -v agy 2>/dev/null)"
     \\echo "agy_skill $(f "$HOME/.gemini/config/skills/rex/SKILL.md")"
     \\echo "agy_hook $(f "$HOME/.config/artoo/agy-rex-hook")"
@@ -149,9 +207,9 @@ pub const State = struct {
     terminfo: ?[]const u8 = null,
     /// `rex skill status --json`'s harnesses; null: not read.
     harnesses: ?[]const Harness = null,
-    /// `agy` on the user's PATH, or empty.
-    /// `command -v claude` as the guest user ("" when absent).
+    /// `command -v` of each agent as the guest user ("" when absent).
     claude: []const u8 = "",
+    pi: []const u8 = "",
     agy: []const u8 = "",
     agy_skill: []const u8 = "-",
     agy_hook: []const u8 = "-",
@@ -167,6 +225,16 @@ pub const State = struct {
     /// Installed and Superlogical's (its Maintainer field).
     pub fn ours(s: State) bool {
         return s.installed() and std.ascii.findIgnoreCase(s.maintainer, "superlogical") != null;
+    }
+
+    /// The agent `x` installs is on the user's PATH.
+    pub fn hasAgent(s: State, x: Installer) bool {
+        return switch (x.kind) {
+            .claude => s.claude.len > 0,
+            .pi => s.pi.len > 0,
+            .agy => s.agy.len > 0,
+            else => false,
+        };
     }
 
     pub fn ready(s: State) bool {
@@ -241,6 +309,7 @@ pub fn parseState(a: Allocator, out: []const u8) !State {
         }
         if (std.mem.eql(u8, key, "skill")) st.harnesses = if (decoded(a, val)) |j| try parseHarnesses(a, j) else null;
         if (std.mem.eql(u8, key, "claude")) st.claude = val;
+        if (std.mem.eql(u8, key, "pi")) st.pi = val;
         if (std.mem.eql(u8, key, "agy")) st.agy = val;
         if (std.mem.eql(u8, key, "agy_skill")) st.agy_skill = val;
         if (std.mem.eql(u8, key, "agy_hook")) st.agy_hook = val;
@@ -265,7 +334,7 @@ pub fn probe(c: *pve.Client, vmid: u32, user: []const u8) !State {
 
 // ---------------------------------------------------------------- judge
 
-/// The steps of `rex setup`, in order. Step 9 (agent profile, permission
+/// The steps of `rex setup`, in order. Step 10 (agent profile, permission
 /// kind) slots in before `tag`.
 pub const Kind = enum {
     key,
@@ -274,11 +343,15 @@ pub const Kind = enum {
     package,
     linger,
     terminfo,
+    /// The agents themselves (`installers`).
+    claude,
+    pi,
+    agy,
     skill,
     agy_skill,
     agy_hook,
     agy_hooks,
-    /// Step 9: the agent profile and the permission kind.
+    /// Step 10: the agent profile and the permission kind.
     profile,
     tag,
 };
@@ -290,7 +363,7 @@ pub const Item = struct {
     label: []const u8,
     from: ?[]const u8,
     to: []const u8,
-    /// Decided again once Rex is installed (it needs `rex`).
+    /// Decided again once Rex and the agents are installed (it needs them).
     after_install: bool = false,
     /// The file the step writes.
     content: []const u8 = "",
@@ -323,7 +396,7 @@ pub const Guest = struct {
     notes: std.ArrayList([]const u8) = .empty,
     /// Why the guest cannot be set up (the run refuses).
     refused: ?[]const u8 = null,
-    /// Step 9's inputs: the loaded `agents.profile` (null: none) and
+    /// Step 10's inputs: the loaded `agents.profile` (null: none) and
     /// `--force-profile`.
     agent_profile: ?profile.Profile = null,
     force_profile: bool = false,
@@ -415,9 +488,20 @@ pub fn judge(a: Allocator, g: *Guest) !void {
         try g.current.append(a, .{ .kind = .terminfo, .text = "terminfo" });
     } else try items.append(a, .{ .kind = .terminfo, .label = "terminfo", .from = if (st.terminfo) |t| (if (t.len > 0) try clean(a, t) else "unknown") else "unknown", .to = "rex terminfo setup --system" });
 
-    // 7. agent skill, for each harness Rex detects.
-    if (!st.ours()) {
-        try items.append(a, .{ .kind = .skill, .label = "agent skill", .from = null, .to = "rex skill setup --session-naming for each agent Rex detects (read after the install)", .after_install = true });
+    // 7. the agents missing from the user's PATH.
+    var agents_missing = false;
+    for (installers) |x| {
+        if (st.hasAgent(x)) {
+            try g.current.append(a, .{ .kind = x.kind, .text = x.label });
+            continue;
+        }
+        agents_missing = true;
+        try items.append(a, .{ .kind = x.kind, .label = x.label, .from = null, .to = try std.fmt.allocPrint(a, "https://{s}, run as {s}{s}", .{ x.url, g.user, if (x.kind == .pi) "; Node.js and npm from Ubuntu first, unless there" else "" }) });
+    }
+
+    // 8. agent skill, for each harness Rex detects.
+    if (!st.ours() or agents_missing) {
+        try items.append(a, .{ .kind = .skill, .label = "agent skill", .from = null, .to = "rex skill setup --session-naming for each agent Rex detects (read after the installs)", .after_install = true });
     } else if (st.harnesses) |hs| {
         var ids: std.ArrayList([]const u8) = .empty;
         var stale: std.ArrayList([]const u8) = .empty;
@@ -444,12 +528,12 @@ pub fn judge(a: Allocator, g: *Guest) !void {
         }
     } else try g.skipped.append(a, .{ .kind = .skill, .text = "agent skill ('rex skill status' gave no answer)" });
 
-    // 8. agy bridge, when agy is on the user's PATH and Rex has no agy harness.
+    // 9. agy bridge, unless Rex has an agy harness.
     try judgeBridge(a, g);
 
-    // 9. profile and permissions: `judgeProfile` (it reads the guest).
+    // 10. profile and permissions: `judgeProfile` (it reads the guest).
 
-    // 10. tag, last.
+    // 11. tag, last.
     if (guest.tagged(g.vm)) {
         try g.current.append(a, .{ .kind = .tag, .text = "tag " ++ guest.tag });
     } else try items.append(a, .{ .kind = .tag, .label = "tag", .from = if (g.vm.tags.len > 0) try clean(a, g.vm.tags) else null, .to = try withTag(a, g.vm.tags) });
@@ -458,10 +542,6 @@ pub fn judge(a: Allocator, g: *Guest) !void {
 fn judgeBridge(a: Allocator, g: *Guest) !void {
     const st = g.state;
     const bridge: []const Kind = &.{ .agy_skill, .agy_hook, .agy_hooks };
-    if (st.agy.len == 0) {
-        for (bridge) |kind| try g.skipped.append(a, .{ .kind = kind, .text = "agy bridge (no agy on the PATH)" });
-        return;
-    }
     if (st.agyHarness()) {
         for (bridge) |kind| try g.skipped.append(a, .{ .kind = kind, .text = "agy bridge (Rex sets up agy itself)" });
         return;
@@ -547,11 +627,15 @@ pub fn readGuestWith(ctx: *Context, c: *pve.Client, v: vms.Vm, opts: Opts) !Gues
     return g;
 }
 
-/// Step 9: read the guest's agent files, plan the profile and
+/// Step 10: read the guest's agent files, plan the profile and
 /// the permission kind, and slot the step in before the tag.
 pub fn judgeProfile(ctx: *Context, c: *pve.Client, g: *Guest) !void {
     const a = ctx.arena;
-    const pg = try profile.read(ctx, c, g.vm.vmid, g.user, g.agent_profile);
+    var pg = try profile.read(ctx, c, g.vm.vmid, g.user, g.agent_profile);
+    // An agent this run installs gets its files in the same run.
+    if (g.has(.claude) != null) pg.claude = true;
+    if (g.has(.pi) != null) pg.pi = true;
+    if (g.has(.agy) != null) pg.agy = true;
     const fence = try fenceOf(ctx, c, g.vm);
     const kind = profile.kindOf(fence, pg.ssh_keys);
     const p = try profile.plan(a, g.agent_profile, pg, kind, g.force_profile);
@@ -649,9 +733,10 @@ pub fn addRows(a: Allocator, l: *exec.Ledger, g: *const Guest) !Report.Rows {
     return .{ .ledger = l, .first = first };
 }
 
-/// Apply `g`'s items in order. After the package step the guest is read
-/// again: the steps that need Rex are decided then (skipped when already
-/// right). Stops at the first failure (ctx.fail, error.Partial).
+/// Apply `g`'s items in order. After the package step, and after the last
+/// agent's, the guest is read again: the steps that need them are decided
+/// then (skipped when already right). Stops at the first failure
+/// (ctx.fail, error.Partial).
 pub fn apply(ctx: *Context, c: *pve.Client, g: *Guest, report: Report) !void {
     const a = ctx.arena;
     var i: usize = 0;
@@ -665,7 +750,7 @@ pub fn apply(ctx: *Context, c: *pve.Client, g: *Guest, report: Report) !void {
         var detail = try applyItem(ctx, c, g, it);
         if (it.kind == .skill and g.has(.profile) == null) {
             // Rex's skill setup may have just created ~/.claude/settings.json,
-            // which step 9 (planned from the earlier read, empty then) now
+            // which step 10 (planned from the earlier read, empty then) now
             // has to bring to the kind the plan named.
             const pg = try profile.read(ctx, c, g.vm.vmid, g.user, g.agent_profile);
             const kind = profile.kindOf(try fenceOf(ctx, c, g.vm), pg.ssh_keys);
@@ -675,11 +760,15 @@ pub fn apply(ctx: *Context, c: *pve.Client, g: *Guest, report: Report) !void {
                 detail = try std.fmt.allocPrint(a, "{s}; then the permission kind {s} ({f})", .{ detail, kind.word(), ui.values.count(p.writes.len, "file") });
             }
         }
-        if (it.kind != .package) {
+        const last_agent = installerOf(it.kind) != null and for (g.items.items[i + 1 ..]) |later| {
+            if (installerOf(later.kind) != null and later.skip == null) break false;
+        } else true;
+        if (it.kind != .package and !last_agent) {
             report.end(i, .done, detail);
             continue;
         }
-        // Rex is installed now: decide its own steps from a fresh read.
+        // Rex, or the last agent, is installed now: decide the steps that
+        // need it from a fresh read.
         var fresh = g.*;
         fresh.state = try probe(c, g.vm.vmid, g.user);
         if (!fresh.state.ours()) {
@@ -691,9 +780,13 @@ pub fn apply(ctx: *Context, c: *pve.Client, g: *Guest, report: Report) !void {
             report.end(i, .failed, why);
             return ctx.fail(error.Partial, "{s}: {s}", .{ g.vm.name, why });
         }
-        report.end(i, .done, try std.fmt.allocPrint(a, "rex {s}", .{try clean(a, fresh.state.pkg_version)}));
+        if (last_agent) for (installers) |x| if (fresh.has(x.kind) != null) {
+            report.end(i, .failed, "not on the PATH");
+            return ctx.fail(error.Partial, "{s} is still not on {s}'s PATH on {s} after its install", .{ x.bin, g.user, g.vm.name });
+        };
+        report.end(i, .done, if (last_agent) detail else try std.fmt.allocPrint(a, "rex {s}", .{try clean(a, fresh.state.pkg_version)}));
         for (g.items.items[i + 1 ..]) |*later| {
-            // Step 9 was planned from its own read; `profile.apply` reads again.
+            // Step 10 was planned from its own read; `profile.apply` reads again.
             if (later.kind == .profile) continue;
             if (fresh.has(later.kind)) |now| {
                 const label = later.label;
@@ -737,6 +830,12 @@ fn applyItem(ctx: *Context, c: *pve.Client, g: *Guest, it: Item) ![]const u8 {
         .terminfo => {
             try edge.run(c, id, "rex terminfo setup --system", terminfo_script, step_timeout_ms);
             return "set up";
+        },
+        .claude, .pi, .agy => {
+            const x = installerOf(it.kind).?;
+            if (it.kind == .pi) try edge.run(c, id, "installing Node.js and npm for pi", node_script, install_timeout_ms);
+            try edge.run(c, id, try std.fmt.allocPrint(a, "installing {s}", .{x.label}), try guest.asUser(a, g.user, try installerScript(a, x)), install_timeout_ms);
+            return "installed; sign in on the guest";
         },
         .skill => {
             var cmd: std.ArrayList(u8) = .empty;
@@ -866,8 +965,11 @@ pub const Fixture = struct {
     linger: bool = true,
     terminfo: ?[]const u8 = "{\"conclusion\":\"Ready: xterm-rex is installed\"}",
     skill: ?[]const u8 = "{\"harnesses\":[{\"id\":\"claude\",\"detected\":true,\"session_naming\":true,\"items\":[{\"kind\":\"skill\",\"state\":\"current\"},{\"kind\":\"hook\",\"state\":\"current\"}]},{\"id\":\"codex\",\"detected\":false,\"session_naming\":true,\"items\":[{\"kind\":\"skill\",\"state\":\"missing\"}]}]}",
-    claude: []const u8 = "",
-    agy: []const u8 = "",
+    claude: []const u8 = "/home/artoo/.local/bin/claude",
+    pi: []const u8 = "/home/artoo/.local/bin/pi",
+    agy: []const u8 = "/home/artoo/.local/bin/agy",
+    /// The agy bridge is current; false: `agy_files` and `hooks` say.
+    bridge: bool = true,
     agy_files: bool = false,
     hooks: ?[]const u8 = null,
 
@@ -890,11 +992,12 @@ pub const Fixture = struct {
         });
         if (f.terminfo) |t| try o.print(a, "terminfo {s}\n", .{try b64(a, t)});
         if (f.skill) |s| try o.print(a, "skill {s}\n", .{try b64(a, s)});
-        try o.print(a, "claude {s}\nagy {s}\n", .{ f.claude, f.agy });
-        if (f.agy_files) {
+        try o.print(a, "claude {s}\npi {s}\nagy {s}\n", .{ f.claude, f.pi, f.agy });
+        if (f.bridge or f.agy_files) {
             try o.print(a, "agy_skill {s}\nagy_hook {s}\nagy_hook_mode 755\n", .{ try sha256Hex(a, agy.skill_stub), try sha256Hex(a, agy.hook_script) });
         } else try o.appendSlice(a, "agy_skill -\nagy_hook -\nagy_hook_mode \n");
-        if (f.hooks) |h| try o.print(a, "agy_hooks {s}\n", .{try b64(a, h)});
+        const hooks = if (f.bridge) try agy.mergeHooks(a, null) else f.hooks;
+        if (hooks) |h| try o.print(a, "agy_hooks {s}\n", .{try b64(a, h)});
         return o.items;
     }
 };
@@ -924,16 +1027,16 @@ test "judge: a set-up guest needs nothing" {
     const a = arena.allocator();
     const g = try judged(a, .{ .a = a }, "artoo;rex");
     try testing.expectEqualStrings("", try kinds(a, &g));
-    try testing.expectEqualStrings("apt key, apt source, apt pin, rex 0.1.0~alpha.23, linger, terminfo, agent skill (claude), tag rex", try currentText(a, &g));
-    try testing.expectEqualStrings("agy bridge (no agy on the PATH)", try skippedText(a, &g));
+    try testing.expectEqualStrings("apt key, apt source, apt pin, rex 0.1.0~alpha.23, linger, terminfo, Claude Code, pi, agy, agent skill (claude), agy bridge, tag rex", try currentText(a, &g));
+    try testing.expectEqualStrings("", try skippedText(a, &g));
 }
 
 test "judge: a fresh guest needs every step; Rex's own steps wait for the install" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const g = try judged(a, .{ .a = a, .key = "-", .sources_hash = "-", .pin_hash = "-", .pkg = "", .linger = false, .terminfo = null, .skill = null }, "artoo");
-    try testing.expectEqualStrings("key sources pin package linger terminfo skill tag", try kinds(a, &g));
+    const g = try judged(a, .{ .a = a, .key = "-", .sources_hash = "-", .pin_hash = "-", .pkg = "", .linger = false, .terminfo = null, .skill = null, .claude = "", .pi = "", .agy = "", .bridge = false }, "artoo");
+    try testing.expectEqualStrings("key sources pin package linger terminfo claude pi agy skill agy_skill agy_hook agy_hooks tag", try kinds(a, &g));
     try testing.expect(g.has(.terminfo).?.after_install and g.has(.skill).?.after_install);
     try testing.expect(g.has(.package).?.from == null);
     try testing.expectEqualStrings("artoo;rex", g.has(.tag).?.to);
@@ -966,7 +1069,7 @@ test "judge: Rex installed by hand with Ubuntu's pin, Perl's rex, linger off, sk
 
     const none = try judged(a, .{ .a = a, .skill = "{\"harnesses\":[{\"id\":\"claude\",\"detected\":false,\"items\":[]}]}" }, "artoo;rex");
     try testing.expectEqualStrings("", try kinds(a, &none));
-    try testing.expectEqualStrings("agent skill (no agent detected), agy bridge (no agy on the PATH)", try skippedText(a, &none));
+    try testing.expectEqualStrings("agent skill (no agent detected)", try skippedText(a, &none));
 }
 
 test "judge: a profile that writes ~/.claude names Claude before Rex can detect it, when Claude is on the PATH" {
@@ -981,32 +1084,50 @@ test "judge: a profile that writes ~/.claude names Claude before Rex can detect 
     // Without a profile, nothing is detected and nothing is named.
     const none = try judged(a, f, "artoo;rex");
     try testing.expect(none.has(.skill) == null);
-    // Without Claude, the profile writes nothing under ~/.claude.
-    var f2 = f;
-    f2.claude = "";
-    var g2: Guest = .{ .vm = test_vm, .user = "artoo", .channel = "stable", .state = try parseState(a, try f2.out()), .agent_profile = g.agent_profile };
-    try judge(a, &g2);
-    try testing.expect(g2.has(.skill) == null);
+}
+
+test "judge: only the missing agents are installed; the skill waits for them" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const g = try judged(a, .{ .a = a, .pi = "" }, "artoo;rex");
+    try testing.expectEqualStrings("pi skill", try kinds(a, &g));
+    try testing.expectEqualStrings("https://pi.dev/install.sh, run as artoo; Node.js and npm from Ubuntu first, unless there", g.has(.pi).?.to);
+    try testing.expect(g.has(.skill).?.after_install);
+    // The bridge is planned with agy itself.
+    const no_agy = try judged(a, .{ .a = a, .agy = "", .bridge = false }, "artoo;rex");
+    try testing.expectEqualStrings("agy skill agy_skill agy_hook agy_hooks", try kinds(a, &no_agy));
+}
+
+test "installerScript: whole download over https, no terminal, the PATH checked" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for (installers) |x| {
+        const s = try installerScript(arena.allocator(), x);
+        for ([_][]const u8{ "--proto =https", x.url, "</dev/null", "command -v" }) |want| try testing.expect(std.mem.find(u8, s, want) != null);
+        try testing.expect(std.mem.find(u8, s, "| sh") == null and std.mem.find(u8, s, "| bash") == null);
+        for (s) |b| try testing.expect(b < 0x80);
+    }
 }
 
 test "judge: the agy bridge when agy is on the PATH; steps aside for Rex's own harness; a broken hooks.json refuses" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const fresh = try judged(a, .{ .a = a, .agy = "/home/artoo/.local/bin/agy", .hooks = "{\"mine\":{\"Stop\":[]}}" }, "artoo;rex");
+    const fresh = try judged(a, .{ .a = a, .bridge = false, .hooks = "{\"mine\":{\"Stop\":[]}}" }, "artoo;rex");
     try testing.expectEqualStrings("agy_skill agy_hook agy_hooks", try kinds(a, &fresh));
     try testing.expect(std.mem.find(u8, fresh.has(.agy_hooks).?.content, "\"mine\"") != null);
 
-    const done = try judged(a, .{ .a = a, .agy = "/home/artoo/.local/bin/agy", .agy_files = true, .hooks = (try agy.mergeHooks(a, null)).? }, "artoo;rex");
+    const done = try judged(a, .{ .a = a, .bridge = false, .agy_files = true, .hooks = (try agy.mergeHooks(a, null)).? }, "artoo;rex");
     try testing.expectEqualStrings("", try kinds(a, &done));
     try testing.expectEqual(agy.Files.current, try agy.files(a, done.state));
     try testing.expectEqual(agy.Files.missing, try agy.files(a, fresh.state));
 
-    const native = try judged(a, .{ .a = a, .agy = "/usr/bin/agy", .skill = "{\"harnesses\":[{\"id\":\"agy\",\"detected\":true,\"session_naming\":true,\"items\":[]}]}" }, "artoo;rex");
+    const native = try judged(a, .{ .a = a, .bridge = false, .skill = "{\"harnesses\":[{\"id\":\"agy\",\"detected\":true,\"session_naming\":true,\"items\":[]}]}" }, "artoo;rex");
     try testing.expectEqualStrings("", try kinds(a, &native));
     try testing.expectEqualStrings("agy bridge (Rex sets up agy itself)", try skippedText(a, &native));
 
-    const broken = try judged(a, .{ .a = a, .agy = "/usr/bin/agy", .hooks = "[" }, "artoo;rex");
+    const broken = try judged(a, .{ .a = a, .bridge = false, .hooks = "[" }, "artoo;rex");
     try testing.expect(broken.refused != null);
 }
 
@@ -1075,6 +1196,6 @@ test "setUpNew: vm new's one step runs rex setup's steps and checks they converg
 test "the setup scripts are ASCII (the guest agent wedges on anything else)" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    for ([_][]const u8{ try probeScript(arena.allocator(), "user"), install_script, refresh_script, terminfo_script, user_write }) |s|
+    for ([_][]const u8{ try probeScript(arena.allocator(), "user"), install_script, refresh_script, terminfo_script, node_script, user_write }) |s|
         for (s) |b| try std.testing.expect(b < 0x80);
 }

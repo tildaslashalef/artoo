@@ -207,7 +207,7 @@ test "rex status VM: a set-up guest with an agent working is ok" {
         "skill claude",
         "claude-code working in naboo-api: fix the tests",
         "agy blocked in naboo-web (waiting for the operator)",
-        "agy bridge    – not checked  no agy on the user's PATH\n",
+        "agy bridge    ✓ ok           current\n",
         "profile       – not checked  no profile set (agents.profile)\n",
         "permissions   ✓ ok           trusted-reach (not fenced)\n",
     });

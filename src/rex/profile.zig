@@ -3,7 +3,7 @@
 //! read by one agent exec, a plan of writes, the writes, and the
 //! `rex status` rows "profile" and "permissions".
 //!
-//! Order for `rex setup` (step 9): `loadConfigured` (or `load`) before the
+//! Order for `rex setup` (step 10): `loadConfigured` (or `load`) before the
 //! plan — it refuses; `read` and `plan` for the confirmation; after the
 //! earlier steps ran, `apply`, which reads the guest again and re-plans so
 //! the merges keep what `rex skill setup` and the agy bridge just wrote.

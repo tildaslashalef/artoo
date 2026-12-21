@@ -174,12 +174,13 @@ the same strict settings.
 ### Rex and coding agents (optional)
 
 To work on a guest in [Rex](https://www.superlogical.com/rex) with
-Claude Code or `agy`, add `--rex` to `vm new` (or run `artoo rex setup
+Claude Code, pi or `agy`, add `--rex` to `vm new` (or run `artoo rex setup
 naboo` later): artoo installs Rex from its signed apt repository, keeps
-sessions across logouts and sets up the agents' Rex skill. Point
+sessions across logouts, installs the three agents from their vendors'
+installers and sets up their Rex skill. Point
 `agents.profile` at a directory of your agent rules, skills and settings
-to copy them to every such guest (SPEC §18.5); install and sign in to
-the agents yourself.
+to copy them to every such guest (SPEC §18.5); sign in to the agents
+yourself.
 
 ## Without Cloudflare or Tailscale
 

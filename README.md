@@ -107,8 +107,9 @@ ordinary guest it creates (`--no-rex` opts out).
   pinned so Ubuntu's unrelated `rex` never wins, with linger so
   sessions survive logout and the terminfo. Claude Code gets Rex's
   agent skill; Antigravity (`agy`) gets the same through an artoo bridge
-  that reports its sessions to Rex. You install and sign in to the
-  agents yourself; artoo never touches their credentials.
+  that reports its sessions to Rex. Claude Code, pi and `agy` are
+  installed by their vendors' own installers when missing; you sign in
+  to each yourself, and artoo never touches their credentials.
 - **Upgrades you choose**: Rex updates arrive with `vm upgrade`, never
   unattended. `rex restart` then moves the running server to the new
   build, but only once no agent is busy there. `rex.channel` picks the

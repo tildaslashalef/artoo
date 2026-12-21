@@ -3425,10 +3425,10 @@ the router flow when a router is rebuilt.
 [Rex](https://www.superlogical.com/rex) is a terminal and multiplexer
 whose server runs on a guest and whose client runs on the workstation;
 sessions outlive the connection. artoo installs it on ordinary guests
-that run coding agents (Claude Code, Antigravity `agy`), sets the agents
-up the same way on each, and lets the lab's own operations (reboots,
-upgrades, removal, renames) know an agent is working there. Rex's
-packages, files and CLI: [API.md](API.md) §5.
+that run coding agents (Claude Code, pi, Antigravity `agy`), installs
+the agents, sets them up the same way on each, and lets the lab's own
+operations (reboots, upgrades, removal, renames) know an agent is
+working there. Rex's packages, files and CLI: [API.md](API.md) §5.
 
 ### 18.1 Scope
 
@@ -3441,11 +3441,14 @@ packages, files and CLI: [API.md](API.md) §5.
   through the SSH config of `vm ssh-config` (§9.10). The guest runs no
   Rex listener: sshd authenticates, Rex has no authentication of its own.
 - **What artoo installs.** Rex from Superlogical's apt repository,
-  signed by a pinned key; nothing is built on the guest. The agents
-  (Claude Code, `agy`) are the operator's to install and sign in to.
+  signed by a pinned key, and the agents Claude Code, pi and `agy`, each
+  by its vendor's own installer (§18.3 step 7); nothing is built on the
+  guest. Signing in to each agent is the operator's.
   artoo never reads, writes or copies an agent's credentials
   (`~/.claude/.credentials.json`, `~/.gemini/` OAuth state).
-- **Updates.** Rex updates arrive with `vm upgrade` (§9.12), not with
+- **Updates.** The agents update themselves (pi with `pi update`); artoo
+  installs a missing one and never touches one that is there. Rex updates
+  arrive with `vm upgrade` (§9.12), not with
   unattended upgrades, which install only Ubuntu's release and
   `-security` pockets (§9.1): a new build's changes are the operator's to
   take. A personal server keeps running, with its
@@ -3498,28 +3501,40 @@ right: a rerun on a set-up guest changes nothing and says so (exit 0,
    still starts on first use and stops when idle.
 6. **terminfo**: `rex terminfo setup --system` when `rex terminfo
    status` is not `Ready`.
-7. **agent skill**: as the guest user, `rex skill setup --session-naming
+7. **agents**: Claude Code (`https://claude.ai/install.sh`), pi
+   (`https://pi.dev/install.sh`) and `agy`
+   (`https://antigravity.google/cli/install.sh`), each one that is not on
+   the guest user's PATH. The installer is downloaded whole over HTTPS,
+   then run as the guest user, without a terminal; it installs the
+   vendor's current version, which artoo does not pin or verify beyond
+   what the installer checks. pi needs Node.js 22.19 or newer with npm:
+   unless the guest has them, `nodejs` and `npm` come from Ubuntu's
+   archive first, as root. The command must be on the PATH afterwards. A
+   failed installer stops the run, as any step does; a rerun continues.
+   After the last one the guest is read again, and steps 8 and 9 are
+   decided then.
+8. **agent skill**: as the guest user, `rex skill setup --session-naming
    --agent A` for each harness `rex skill status` detects (Claude Code,
    Codex, OpenCode, pi) with an item outdated or missing or session
    naming off; skipped with a note when none is detected. Claude counts
    as detected when `claude` is on the guest user's PATH and the agent
    profile writes under `~/.claude`: Rex detects Claude by that
-   directory, which step 9 creates on a fresh guest, after this step has
+   directory, which step 10 creates on a fresh guest, after this step has
    run. Items Rex
    reports `foreign` or `unreadable` are left alone and named in the
    plan; a `foreign` item is replaced only by `rex skill setup --force`
    on the guest, never by artoo.
-8. **agy bridge** (§18.4), when `agy` is on the guest user's PATH.
-9. **agent profile** (§18.5) when `agents.profile` is set, and the
+9. **agy bridge** (§18.4).
+10. **agent profile** (§18.5) when `agents.profile` is set, and the
    **permission kind** (§18.6) always: for Claude where it is (on the
    PATH, or `~/.claude/settings.json` exists), for agy where it is. The
    guest is read again just before this step, so the merges keep what
-   steps 7 and 8 wrote. When step 9 had nothing to do at the plan but
-   step 7 runs (and may create `~/.claude/settings.json`), the kind is
-   planned again right after step 7 and written within it ("then the
+   steps 8 and 9 wrote. The plan counts an agent that step 7 installs as
+   there. When step 10 had nothing to do at the plan but step 8 runs
+   (and may create `~/.claude/settings.json`), the kind is planned again right after step 8 and written within it ("then the
    permission kind trusted-reach (1 file)"), keeping the kind the plan
    named.
-10. **tag** `rex`, added with the config digest.
+11. **tag** `rex`, added with the config digest.
 
 Commands as the guest user run through `runuser -u USER -- env HOME=…
 XDG_RUNTIME_DIR=/run/user/UID REX_AUTOSTART=0 PATH=…`, never a login
@@ -3587,7 +3602,7 @@ nor counted in `rex status` or `vm verify` (a file artoo wrote there
 before stays in the manifest).
 The `~/.agents` paths are shared by every agent and are always
 written. The permission kind follows which agents are there on its own
-terms (§18.3 step 9).
+terms (§18.3 step 10).
 Every guest-side read and write of the profile runs as the guest user,
 never root: the home's links are the user's to set, and root following
 one would reach outside it. Files keep their executable bit (0755, else
@@ -3805,7 +3820,7 @@ it again continues.
 
 Offline: the probe script's JSON for every state (a fresh guest, Rex
 from another origin, a suite against the guest's channel tag, wrong pins, linger off, a stale server, an
-outdated skill, profile drift, each permission kind); the profile's
+outdated skill, missing agents, a failed agent installer, profile drift, each permission kind); the profile's
 refusals; the JSON merges; the bridge's hook output for each event; the
 hosts plan from a fake `rex` runner (Perl's `rex` never run, a CLI
 that is not Rex, one that hangs); the reboot guard; `rex restart`'s

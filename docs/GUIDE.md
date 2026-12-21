@@ -348,7 +348,7 @@ artoo config set guests.fence_allow_out 'naboo hoth tcp 5432'   # a kept outboun
 
 ```console
 artoo config set agents.profile ~/dotfiles   # optional: rules, skills and settings for the agents
-artoo rex setup naboo -n                     # the plan: package, pins, linger, skill, profile, permissions
+artoo rex setup naboo -n                     # the plan: package, pins, linger, agents, skill, profile, permissions
 artoo rex setup naboo                        # a live change: an approved plan first
 artoo rex status                             # every guest tagged rex, with the agents working there
 artoo rex restart -n                         # after a Rex upgrade: the plan, which old servers would stop
@@ -358,8 +358,9 @@ artoo vm new hoth --rex                      # a new guest with Rex (or rex.defa
 ```
 
 - Ordinary guests only; the edge, the router and the watchdog are
-  refused. Install and sign in to the agents yourself (`claude`,
-  `agy`); artoo never copies an agent's login.
+  refused. Claude Code, pi and `agy` are installed when missing, from
+  their vendors' installers; sign in to each yourself on the guest
+  (`claude`, `pi`, `agy`). artoo never copies an agent's login.
 - The permission kind follows the fence: a fenced guest without private
   SSH keys runs agents without prompts (`sandboxed`); every other guest
   keeps prompts and has bypass mode disabled (`trusted-reach`). Fence

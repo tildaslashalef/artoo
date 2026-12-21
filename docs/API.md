@@ -486,6 +486,16 @@ from Superlogical's documentation and the packages themselves (SPEC §18).
   `sh -c` in that directory, reads JSON on stdin and prints JSON
   (`SessionStart`: `{"injectSteps": [{"systemMessage": {"systemMessage":
   TEXT}}]}`; `Stop`'s input has `terminationReason`).
+- **Agent installers** (the scripts themselves, read 2026-12-21):
+  `https://claude.ai/install.sh` (bash) and
+  `https://antigravity.google/cli/install.sh` (bash) check the binary
+  against their manifest's SHA-256 and SHA-512 and install under the
+  user's home, `agy` in `~/.local/bin`. `https://pi.dev/install.sh` (sh)
+  needs Node.js 22.19.0 or newer and npm, and without a terminal exits
+  instead of installing them; it runs `npm ci` into
+  `~/.pi/agent/install` and links `pi` into `~/.local/bin` when that is
+  on the PATH. Without a terminal it asks nothing. Ubuntu 26.04 carries
+  `nodejs` 22.22.1 (universe).
 - **Claude Code settings:** `permissions.defaultMode` (`default`,
   `acceptEdits`, `plan`, `auto`, `dontAsk`, `bypassPermissions`); `auto`
   and `bypassPermissions` take effect from user settings, not a

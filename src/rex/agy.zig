@@ -301,7 +301,7 @@ test "check: the agy bridge row from the guest's probe" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const probe_out = try (setup.Fixture{ .a = a, .agy = "/home/artoo/.local/bin/agy", .agy_files = true }).out();
+    const probe_out = try (setup.Fixture{ .a = a, .bridge = false, .agy_files = true }).out();
     var g: testkit.Gateway = undefined;
     try g.init(&.{
         .{ .respond = .{ .body = "{\"data\":{\"pid\":42}}" } },

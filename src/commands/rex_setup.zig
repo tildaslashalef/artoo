@@ -1,5 +1,5 @@
-//! `artoo rex setup VM…`: Rex, its agent skill and the agy
-//! bridge on ordinary guests, through the guest agent. One plan for every
+//! `artoo rex setup VM…`: Rex, the coding agents, Rex's skill for them
+//! and the agy bridge on ordinary guests, through the guest agent. One plan for every
 //! guest (a change row per step), confirmed once; each step is read first
 //! and reported, not redone, when already right.
 
@@ -71,10 +71,12 @@ pub const SetupOp = struct {
         var notes: std.ArrayList([]const u8) = .empty;
         var todo: usize = 0;
         var install = false;
+        var agents = false;
         for (op.guests) |*g| {
             if (g.items.items.len > 0) todo += 1;
             for (g.items.items) |it| {
                 if (it.kind == .package) install = true;
+                if (setup_mod.installerOf(it.kind) != null) agents = true;
                 try changes.append(a, .{ .field = try std.fmt.allocPrint(a, "{s} {s}", .{ g.vm.name, it.label }), .from = it.from, .to = it.to });
                 for (it.changes) |ch| try changes.append(a, .{ .field = try std.fmt.allocPrint(a, "{s} {s}", .{ g.vm.name, ch.field }), .from = ch.from, .to = ch.to });
             }
@@ -88,6 +90,7 @@ pub const SetupOp = struct {
         }
         if (todo == 0) return null;
         if (install) try notes.append(a, "Rex comes from pkgs.superlogical.com, signed by the key embedded in artoo and pinned over Ubuntu's unrelated rex; updates arrive with 'artoo vm upgrade'.");
+        if (agents) try notes.append(a, "The agents come from their vendors' installers, the version of the day, not pinned by artoo; each updates itself. Sign in to each on the guest: artoo never handles their credentials.");
         try notes.append(a, "Commands as the guest user run with REX_AUTOSTART=0: no step starts a Rex server.");
         try notes.append(a, "Steps run in order and stop at the first failure; nothing is undone automatically. Re-running continues.");
         return .{
@@ -157,7 +160,7 @@ pub const SetupOp = struct {
 
 pub const setup = struct {
     pub const name = "setup";
-    pub const summary = "Set up Rex, its agent skill, the agent profile and permissions on guests";
+    pub const summary = "Set up Rex, the coding agents, the agent profile and permissions on guests";
     pub const details =
         \\Installs Rex on ordinary artoo guests (not the edge, the router or the
         \\watchdog) through the guest agent and keeps it set up. One plan covers
@@ -173,9 +176,12 @@ pub const setup = struct {
         \\    Rex keeps its version; 'artoo vm upgrade' updates it)
         \\  linger for guests.user: sessions survive the last logout
         \\  terminfo: 'rex terminfo setup --system' when not Ready
+        \\  Claude Code, pi and agy: each one missing from the user's PATH, by
+        \\    its vendor's own installer over https, as the guest user (pi also
+        \\    gets Node.js and npm from Ubuntu); you sign in to each yourself
         \\  agent skill: 'rex skill setup --session-naming' for each agent Rex
         \\    detects (Claude Code, Codex, OpenCode, pi)
-        \\  agy bridge, when agy is on the user's PATH: Rex's skill, and hooks
+        \\  agy bridge: Rex's skill, and hooks
         \\    that give agy Rex's session context and its status per terminal
         \\  agent profile (agents.profile) and the permission kind: a fenced
         \\    guest without private SSH keys runs agents without prompts, every
@@ -243,7 +249,7 @@ const pid = "{\"data\":{\"pid\":42}}";
 const naboo_list = "{\"data\":[{\"vmid\":201,\"name\":\"naboo\",\"status\":\"running\",\"tags\":\"artoo\"}]}";
 const naboo_rex_list = "{\"data\":[{\"vmid\":201,\"name\":\"naboo\",\"status\":\"running\",\"tags\":\"artoo;rex\"}]}";
 
-/// The agent-profile read of step 9: no Claude, no profile.
+/// The agent-profile read of step 10: no Claude, no profile.
 fn profileRead(a: std.mem.Allocator, f: @import("../rex/profile.zig").ProbeFixture) ![2]R {
     return .{ r("agent/exec HTTP", pid), r("exec-status", try agentOut(a, 0, try @import("../rex/profile.zig").probeOut(a, f), "")) };
 }
@@ -284,8 +290,7 @@ test "rex setup -n: the hand-installed guest's pin differs from upstream's; done
         "naboo apt pin  not upstream's → Rex 1001, every other origin -1 (/etc/apt/preferences.d/rex)",
         "naboo linger   off → on for artoo (sessions survive logout)",
         "naboo tag      artoo → artoo;rex",
-        "naboo: already right: apt key, apt source, rex 0.1.0~alpha.23, terminfo, agent skill (claude), permissions (trusted-reach).",
-        "naboo: not set up: agy bridge (no agy on the PATH).",
+        "naboo: already right: apt key, apt source, rex 0.1.0~alpha.23, terminfo, Claude Code, pi, agy, agent skill (claude), agy bridge, permissions (trusted-reach).",
         "Dry run: nothing was sent.",
     });
     try testing.expect(std.mem.find(u8, g.h.stdout(), "fenced, but holds") == null);
@@ -401,73 +406,139 @@ test "rex setup: the guest agent not answering refuses" {
     try expectLines(g.h.stderr(), &.{"the guest agent of naboo does not answer"});
 }
 
-test "rex setup: a fresh guest installs Rex, decides terminfo and the skill after the install, tags last" {
+test "rex setup: a fresh guest gets Rex, then the agents, then what needs them, the tag last" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    const P = @import("../rex/profile.zig");
     const F = setup_mod.Fixture;
-    const fresh = try (F{ .a = a, .key = "-", .sources_hash = "-", .pin_hash = "-", .pkg = "", .linger = false, .terminfo = null, .skill = null }).out();
-    // After the install: terminfo already Ready, no agent detected yet.
-    const installed = try (F{ .a = a, .linger = false, .skill = "{\"harnesses\":[{\"id\":\"claude\",\"detected\":false,\"items\":[]}]}" }).out();
-    const after = try (F{ .a = a, .skill = "{\"harnesses\":[{\"id\":\"claude\",\"detected\":false,\"items\":[]}]}" }).out();
-    const ok = try agentOut(a, 0, "", "");
+    const missing = "{\"harnesses\":[{\"id\":\"claude\",\"detected\":true,\"session_naming\":true,\"items\":[{\"kind\":\"skill\",\"state\":\"missing\"}]}]}";
+    const fresh = try (F{ .a = a, .key = "-", .sources_hash = "-", .pin_hash = "-", .pkg = "", .linger = false, .terminfo = null, .skill = null, .claude = "", .pi = "", .agy = "", .bridge = false }).out();
+    // After Rex: terminfo already Ready, no agent yet. After the agents:
+    // Rex detects Claude.
+    const with_rex = try (F{ .a = a, .linger = false, .skill = "{\"harnesses\":[]}", .claude = "", .pi = "", .agy = "", .bridge = false }).out();
+    const with_agents = try (F{ .a = a, .skill = missing, .bridge = false }).out();
+    const want = try P.plan(a, null, .{ .home = "/home/naboo", .claude = true, .agy = true }, .trusted_reach, false);
+    try testing.expectEqual(@as(usize, 2), want.writes.len);
+    const run = r("agent/exec HTTP", pid);
+    const ok = r("exec-status", try agentOut(a, 0, "", ""));
     const pr = try profileRead(a, no_agents);
+    const pr_agents = try profileRead(a, .{ .agents = "claude agy pi " });
+    const pr_after = try profileRead(a, .{ .agents = "claude agy pi ", .claude_settings = want.writes[0].content, .fish = want.writes[1].content });
     var g: testkit.Gateway = undefined;
     try g.initRoutes(&.{
         r("GET /api2/json/nodes/pve/qemu HTTP", naboo_list),
         r("agent/ping", ok_ping),
-        r("agent/exec HTTP", pid),
+        run,
         r("exec-status", try agentOut(a, 0, fresh, "")),
         pr[0],
         pr[1],
         // key, sources, pin, install
-        r("agent/exec HTTP", pid),
-        r("exec-status", ok),
-        r("agent/exec HTTP", pid),
-        r("exec-status", ok),
-        r("agent/exec HTTP", pid),
-        r("exec-status", ok),
-        r("agent/exec HTTP", pid),
-        r("exec-status", ok),
+        run,
+        ok,
+        run,
+        ok,
+        run,
+        ok,
+        run,
+        ok,
         // read again after the install
-        r("agent/exec HTTP", pid),
-        r("exec-status", try agentOut(a, 0, installed, "")),
-        // linger
-        r("agent/exec HTTP", pid),
-        r("exec-status", ok),
+        run,
+        r("exec-status", try agentOut(a, 0, with_rex, "")),
+        // linger, Claude Code, Node.js, pi, agy
+        run,
+        ok,
+        run,
+        ok,
+        run,
+        ok,
+        run,
+        ok,
+        run,
+        ok,
+        // read again after the last agent
+        run,
+        r("exec-status", try agentOut(a, 0, with_agents, "")),
+        // agent skill, then agy's skill, hook and hooks
+        run,
+        ok,
+        run,
+        ok,
+        run,
+        ok,
+        run,
+        ok,
+        // permissions: read again, Claude's settings and the fish file
+        pr_agents[0],
+        pr_agents[1],
+        run,
+        ok,
+        run,
+        ok,
         // tag
         r("GET /api2/json/nodes/pve/qemu/201/config", "{\"data\":{\"tags\":\"artoo\",\"digest\":\"d1\"}}"),
         r("PUT /api2/json/nodes/pve/qemu/201/config", "{\"data\":null}"),
         // verify
         r("GET /api2/json/nodes/pve/qemu HTTP", naboo_rex_list),
-        r("agent/exec HTTP", pid),
-        r("exec-status", try agentOut(a, 0, after, "")),
-        pr[0],
-        pr[1],
+        run,
+        r("exec-status", try agentOut(a, 0, try (F{ .a = a }).out(), "")),
+        pr_after[0],
+        pr_after[1],
     });
     defer g.deinit();
     try testing.expectEqual(testkit.Exit.ok, g.h.run(&root, "rex setup naboo -y"));
     try testing.expectEqual(@as(usize, 0), g.srv.unused());
-    const out = g.h.stdout();
-    try expectLines(out, &.{
-        "naboo package      (none) → rex from pkgs.superlogical.com (stable)",
-        "naboo terminfo     (none) → rex terminfo setup --system, unless Ready (read after the install)",
-        "naboo apt key      done  /etc/apt/keyrings/rex-archive-keyring.gpg",
-        "naboo package      done  rex 0.1.0~alpha.23",
-        "naboo terminfo     skipped  terminfo",
-        "naboo agent skill  skipped  agent skill (no agent detected)",
-        "naboo tag          done  rex",
+    try expectLines(g.h.stdout(), &.{
+        "naboo package           (none) → rex from pkgs.superlogical.com (stable)",
+        "naboo Claude Code       (none) → https://claude.ai/install.sh, run as artoo",
+        "naboo apt key           done  /etc/apt/keyrings/rex-archive-keyring.gpg",
+        "naboo package           done  rex 0.1.0~alpha.23",
+        "naboo terminfo          skipped  terminfo",
+        "naboo pi                done  installed; sign in on the guest",
+        "naboo agent skill       done  claude",
+        "naboo permission files  done  2 files written, trusted-reach",
+        "naboo tag               done  rex",
         "Rex is set up on naboo",
     });
     var put: ?[]const u8 = null;
     var wrote_key = false;
-    for (g.srv.received) |req| if (req) |q| {
+    var node_at: ?usize = null;
+    var pi_at: ?usize = null;
+    for (g.srv.received, 0..) |req, i| if (req) |q| {
         if (std.mem.startsWith(u8, q, "PUT ")) put = q;
         // The keyring travels as base64 on the agent's stdin.
         if (std.mem.find(u8, q, "rex-archive-keyring.gpg") != null and std.mem.find(u8, q, "input-data=") != null) wrote_key = true;
+        if (std.mem.find(u8, q, "nodejs") != null) node_at = i;
+        if (std.mem.find(u8, q, "pi.dev") != null) {
+            pi_at = i;
+            try testing.expect(std.mem.find(u8, q, "runuser") != null);
+        }
     };
     try testing.expect(std.mem.endsWith(u8, put.?, "tags=artoo%3Brex&digest=d1"));
     try testing.expect(wrote_key);
+    try testing.expect(node_at.? < pi_at.?);
+}
+
+test "rex setup: an agent's failed installer stops the run, naming it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pr = try profileRead(a, no_agents);
+    var g: testkit.Gateway = undefined;
+    try g.initRoutes(&.{
+        r("GET /api2/json/nodes/pve/qemu HTTP", naboo_rex_list),
+        r("agent/ping", ok_ping),
+        r("agent/exec HTTP", pid),
+        r("exec-status", try agentOut(a, 0, try (setup_mod.Fixture{ .a = a, .claude = "" }).out(), "")),
+        pr[0],
+        pr[1],
+        r("agent/exec HTTP", pid),
+        r("exec-status", try agentOut(a, 1, "", "Checksum verification failed")),
+    });
+    defer g.deinit();
+    try testing.expectEqual(testkit.Exit.partial, g.h.run(&root, "rex setup naboo -y"));
+    try expectLines(g.h.stdout(), &.{ "naboo Claude Code       failed", "naboo agent skill       not run" });
+    try expectLines(g.h.stderr(), &.{"installing Claude Code failed (exit 1): Checksum verification failed"});
 }
 
 test "rex setup: the skill step creates Claude's settings; the permission kind follows in the same run" {
@@ -477,7 +548,7 @@ test "rex setup: the skill step creates Claude's settings; the permission kind f
     const P = @import("../rex/profile.zig");
     const F = setup_mod.Fixture;
     // Claude not on the restricted PATH, so the first read sees no agent
-    // and no settings: step 9 has nothing to do then.
+    // and no settings: step 10 has nothing to do then.
     const before = try (F{ .a = a, .skill = "{\"harnesses\":[{\"id\":\"claude\",\"detected\":true,\"session_naming\":true,\"items\":[{\"kind\":\"skill\",\"state\":\"missing\"},{\"kind\":\"hook\",\"state\":\"missing\"}]}]}" }).out();
     const hooks = "{\"hooks\":{\"SessionStart\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"rex __internal session-start\",\"timeout\":5}]}]}}";
     const want = try P.plan(a, null, .{ .home = "/home/naboo", .claude_settings = hooks }, .trusted_reach, false);
@@ -497,7 +568,7 @@ test "rex setup: the skill step creates Claude's settings; the permission kind f
         // rex skill setup
         r("agent/exec HTTP", pid),
         r("exec-status", ok),
-        // step 9 read again, then the settings written
+        // step 10 read again, then the settings written
         pr_hooks[0],
         pr_hooks[1],
         r("agent/exec HTTP", pid),
@@ -549,8 +620,8 @@ test "rex setup: the agy bridge is written as the user, other hooks kept" {
     const a = arena.allocator();
     const F = setup_mod.Fixture;
     const hooks = "{\"mine\":{\"Stop\":[]}}";
-    const before = try (F{ .a = a, .agy = "/home/artoo/.local/bin/agy", .hooks = hooks }).out();
-    const after = try (F{ .a = a, .agy = "/home/artoo/.local/bin/agy", .agy_files = true, .hooks = (try agy.mergeHooks(a, hooks)).? }).out();
+    const before = try (F{ .a = a, .bridge = false, .hooks = hooks }).out();
+    const after = try (F{ .a = a, .bridge = false, .agy_files = true, .hooks = (try agy.mergeHooks(a, hooks)).? }).out();
     const ok = try agentOut(a, 0, "", "");
     const pr_before = try profileRead(a, .{ .agents = "agy " });
     const pr_after = try profileRead(a, .{ .agents = "agy ", .fish = @import("../rex/permissions.zig").fishFile(.trusted_reach) });
