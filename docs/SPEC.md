@@ -1095,16 +1095,23 @@ probe (below) and the watchdog's probe (§9.9) use it.
   exists). `-o json` adds `health` (always a path, `/` by default) and
   `health_down` (`null` when unset).
 - `svc add NAME VM:PORT [--health PATH [--health-down TEXT]]`: route,
-  then record; a half that exists and matches is kept (repairs drift).
+  then record, then the watchdog's probes (below); a half that exists and
+  matches is kept (repairs drift).
   An existing route to the same `VM:PORT` whose health differs from the
   flags is rewritten, so `svc add` also repairs health.
 - `svc set NAME VM:PORT [--health PATH [--health-down TEXT]]`: moves a
-  service; route only, name and record stay.
+  service; route and probe only, name and record stay.
 - In both, without `--health` the route file's health is kept;
   `--health` replaces both values (`--health /` alone resets to the
   default); `--health-down` without `--health` is a usage error.
-- `svc rm NAME`: record, then route; typed confirmation (`--confirm
-  NAME`), as a gateway delete.
+- `svc rm NAME`: record, route, then the watchdog's probes; typed
+  confirmation (`--confirm NAME`), as a gateway delete.
+- **The watchdog's probes** follow every route written or removed: its own
+  Alloy configuration is rendered from the edge's routes as `watch setup`
+  renders it, that file alone, and Alloy restarted if it changed. It is
+  the last step: when it fails the service is done, and the run ends with
+  exit 8 naming `artoo watch setup`. A stopped watchdog is a plan note; one
+  not set up yet is left to `watch setup`; without one there is no step.
 - `vm urls VM` (read-only; `vm ls` stays fast and shows only machine
   names): each service whose route points at the VM (name, port,
   `https://<name>.apps…/`) and the lab tunnel's public hosts that reach
@@ -1560,9 +1567,8 @@ logs are lost with the VM; `vm new --role watch` leaves it out of
   - **Probes.** `scarif` probes (Alloy's `prometheus.exporter.blackbox`)
     each service name over HTTPS through the edge (status and certificate
     expiry, trusting the public roots), taken from the edge's route files
-    at `watch setup` time (a new service or a changed health: run `watch
-    setup` again). The target is `https://<name>.apps.<domain><path>` with
-    the service's health path (§9.6; `/` by default); success is a 2xx
+    by `watch setup` and after every `svc add|set|rm` (§9.6). The target
+    is `https://<name>.apps.<domain><path>` with the service's health path (§9.6; `/` by default); success is a 2xx
     answer (blackbox's default). A service with a down text gets its own
     module, `https-<name>` (module `https` plus
     `fail_if_body_matches_regexp` with the text regex-escaped), so a 200
@@ -1575,9 +1581,8 @@ logs are lost with the VM; `vm new --role watch` leaves it out of
     `job="integrations/blackbox/<service>"` and `host=<watchdog>` (Alloy's
     names), so the watchdog's Alloy relabels them with `service` (the
     name), `url` (the probed target) and `vm` (the route file's upstream
-    guest), rendered per service at `watch setup` time like the targets;
-    `host` stays the watchdog that probes. A moved service (`svc set`) gets
-    its new `vm` at the next `watch setup`.
+    guest), rendered per service with the targets;
+    `host` stays the watchdog that probes.
 - **Proxmox.** Proxmox's built-in External Metric Server, **InfluxDB over
   HTTP** to `scarif`'s address `:8428` (organization, bucket and token
   empty — VictoriaMetrics' documented Proxmox setup); not Proxmox's

@@ -24,6 +24,7 @@ const template = @import("template.zig");
 const k = @import("node.zig");
 
 const vm_fence = @import("vm_fence.zig");
+const watch = @import("watch.zig");
 const Context = app.Context;
 
 pub const dir = "/etc/caddy/services";
@@ -518,6 +519,41 @@ pub const ls = struct {
     }
 };
 
+// ---------------------------------------------------------------- the watchdog's probes
+
+/// The plan line of the step below, or the note when the watchdog is not
+/// running and cannot follow.
+fn probesPlan(a: std.mem.Allocator, w: vms.Vm, to: []const u8, changes: *std.ArrayList(ui.blocks.Change), notes: *std.ArrayList([]const u8)) !void {
+    if (w.running()) return changes.append(a, .{ .field = "watchdog", .from = try std.fmt.allocPrint(a, "probes on {s}", .{w.name}), .to = to });
+    try notes.append(a, try std.fmt.allocPrint(a, "The watchdog {s} is {s} and keeps its old probes; run 'artoo watch setup' once it runs.", .{ w.name, w.status }));
+}
+
+/// The last step: the watchdog probes the services as they are now. The
+/// service itself is done by then, so a failure says only that.
+fn followProbes(ctx: *Context, c: *pve.Client, l: *exec.Ledger, i: usize, w: vms.Vm) !void {
+    l.set(i, .unknown, "");
+    const got = refresh(ctx, c, w) catch |err| {
+        if (err == error.OutOfMemory or err == error.Canceled) return err;
+        const why = ctx.diag orelse @errorName(err);
+        l.set(i, .failed, "");
+        return ctx.fail(error.Partial, "the service is done, but the watchdog {s} may keep its old probes ({s}); 'artoo watch setup' updates them", .{ w.name, why });
+    };
+    l.set(i, .done, switch (got) {
+        .written => w.name,
+        .current => "already current",
+        .not_set_up => "not set up yet: 'artoo watch setup' adds them",
+    });
+}
+
+fn addProbesStep(a: std.mem.Allocator, l: *exec.Ledger, w: ?vms.Vm) !?usize {
+    return if (w != null and w.?.running()) try l.add(a, "update the watchdog's probes") else null;
+}
+
+fn refresh(ctx: *Context, c: *pve.Client, w: vms.Vm) !watch.Refresh {
+    if (!try agent.ping(c, w.vmid)) return ctx.fail(error.Partial, "its guest agent does not answer", .{});
+    return watch.refreshProbes(ctx, c, w);
+}
+
 // ---------------------------------------------------------------- add / set
 
 const Mode = enum { add, set };
@@ -550,6 +586,8 @@ const PutOp = struct {
     probe: Probe = .{},
     /// Fenced guests whose fence the move opens or closes.
     fences: []const vm_fence.Follow = &.{},
+    /// The watchdog, which probes every service.
+    watch_vm: ?vms.Vm = null,
 
     pub fn read(op: *PutOp, ctx: *Context) !void {
         const a = ctx.arena;
@@ -557,6 +595,7 @@ const PutOp = struct {
         op.target = try fqdn(ctx, op.d, op.name);
         const list = try vms.list(op.c);
         op.edge_vm = try edge.edgeVmFrom(ctx, op.c, list);
+        op.watch_vm = watch.inList(list);
         op.edge_addr = try edgeAddress(op.c, op.edge_vm);
         op.view = try readEdge(op.c, op.edge_vm.vmid, op.d);
         if (!op.view.caddy_active) return ctx.fail(error.Refused, "Caddy is not running on {s}; see 'artoo edge status'", .{op.edge_vm.name});
@@ -609,7 +648,8 @@ const PutOp = struct {
         if (op.write_route) try notes.append(a, "Caddy validates the whole configuration first and reloads gracefully; a rejected route is put back.");
         if (op.mode == .set and op.record == null) try notes.append(a, try std.fmt.allocPrint(a, "{s} has no DNS record; 'artoo svc add {s} {s}' adds it.", .{ op.target, op.name, up }));
         if (op.add_record) try notes.append(a, no_etags);
-        if (health_changes) try notes.append(a, try std.fmt.allocPrint(a, "Health is not routing: Caddy proxies every path. Run 'artoo watch setup' afterwards so the watchdog probes https://{s}{s}.", .{ op.target, op.health.path }));
+        if (health_changes) try notes.append(a, try std.fmt.allocPrint(a, "Health is not routing: Caddy proxies every path. The probes request https://{s}{s}.", .{ op.target, op.health.path }));
+        if (op.write_route) if (op.watch_vm) |w| try probesPlan(a, w, try std.fmt.allocPrint(a, "https://{s}{s} probed", .{ op.target, op.health.path }), &changes, &notes);
         return .{
             .action = if (same)
                 try std.fmt.allocPrint(a, "Set the health of service {s} {s} {s}", .{ op.name, ctx.ui.glyphs.arrow, try op.health.describe(a) })
@@ -637,6 +677,7 @@ const PutOp = struct {
         const s_route = if (op.write_route) try l.add(a, "write route, reload Caddy") else null;
         const s_rec = if (op.add_record) try l.add(a, "add DNS record") else null;
         const s_close = try addFenceSteps(a, l, op.fences, false);
+        const s_watch = if (op.write_route) try addProbesStep(a, l, op.watch_vm) else null;
         errdefer {
             ctx.out.writeAll("\n") catch {};
             l.render(ctx.out, &ctx.ui) catch {};
@@ -665,6 +706,7 @@ const PutOp = struct {
             l.set(i, .done, op.target);
         }
         try runFenceSteps(op.c, l, op.fences, s_close, false);
+        if (s_watch) |i| try followProbes(ctx, op.c, l, i, op.watch_vm.?);
     }
 
     pub fn verify(op: *PutOp, ctx: *Context) !bool {
@@ -761,6 +803,7 @@ pub const add = struct {
         \\  an A record on UniFi pointing NAME at the edge VM
         \\  a probe from the edge (a 502 is only a warning: the service may not
         \\    run yet)
+        \\  the watchdog's probes brought up to date, when there is a watchdog
         \\
         \\A half that already exists and matches is kept, so a rerun completes
         \\a half-done add.
@@ -768,8 +811,7 @@ pub const add = struct {
         \\Health: --health names the path that reports the service's health
         \\(default /) and --health-down a text that means down in its answer.
         \\Both are kept in the route and used by the edge probe and the
-        \\watchdog ('artoo watch setup' picks up a change). Without --health an
-        \\existing route keeps its health; an existing route to the same VM:PORT
+        \\watchdog. Without --health an existing route keeps its health; an existing route to the same VM:PORT
         \\with other health is rewritten.
     ;
     pub const positionals = put_positionals;
@@ -790,7 +832,7 @@ pub const set = struct {
     pub const summary = "Move a service name to another guest or port";
     pub const details =
         \\Points an existing service name at a new VM:PORT. Only the route on
-        \\the edge VM changes; the name, its UniFi record and any public route
+        \\the edge VM and the watchdog's probe change; the name, its UniFi record and any public route
         \\stay as they are.
         \\
         \\The health path and down text are kept unless --health replaces them;
@@ -824,6 +866,7 @@ const RmOp = struct {
     fp: []const u8 = "",
     ledger: exec.Ledger = .{},
     fences: []const vm_fence.Follow = &.{},
+    watch_vm: ?vms.Vm = null,
 
     pub fn read(op: *RmOp, ctx: *Context) !void {
         const a = ctx.arena;
@@ -831,6 +874,7 @@ const RmOp = struct {
         op.d = try domains(ctx);
         const list = try vms.list(op.c);
         op.edge_vm = try edge.edgeVmFrom(ctx, op.c, list);
+        op.watch_vm = watch.inList(list);
         op.edge_addr = try edgeAddress(op.c, op.edge_vm);
         const view = try readEdge(op.c, op.edge_vm.vmid, op.d);
         op.route = view.find(op.name);
@@ -870,6 +914,7 @@ const RmOp = struct {
         if (op.record_note) |n| try notes.append(a, n);
         if (op.public_note) |n| try notes.append(a, n);
         if (op.route) |r| if (r.edited) try notes.append(a, "The route was edited by hand; the edits are lost.");
+        if (op.route != null) if (op.watch_vm) |w| try probesPlan(a, w, try std.fmt.allocPrint(a, "without {s}", .{op.name}), &changes, &notes);
         try notes.append(a, "Steps run in order and stop at the first failure.");
         return .{
             .action = try std.fmt.allocPrint(a, "Remove service {s}", .{op.name}),
@@ -892,6 +937,7 @@ const RmOp = struct {
         const s_rec = if (op.record != null) try l.add(a, "remove DNS record") else null;
         const s_route = if (op.route != null) try l.add(a, "remove route, reload Caddy") else null;
         const s_close = try addFenceSteps(a, l, op.fences, false);
+        const s_watch = if (op.route != null) try addProbesStep(a, l, op.watch_vm) else null;
         errdefer {
             ctx.out.writeAll("\n") catch {};
             l.render(ctx.out, &ctx.ui) catch {};
@@ -911,6 +957,7 @@ const RmOp = struct {
             l.set(i, .done, "");
         }
         try runFenceSteps(op.c, l, op.fences, s_close, false);
+        if (s_watch) |i| try followProbes(ctx, op.c, l, i, op.watch_vm.?);
     }
 
     pub fn verify(op: *RmOp, ctx: *Context) !bool {
@@ -982,8 +1029,8 @@ pub const rm = struct {
     pub const summary = "Remove a service name (destructive)";
     pub const details =
         \\Deletes the service name's UniFi record (only when it points at the
-        \\edge VM), then its route on the edge VM, and reloads Caddy. The guest
-        \\and its service are untouched.
+        \\edge VM), then its route on the edge VM, reloads Caddy and drops the
+        \\watchdog's probe. The guest and its service are untouched.
         \\
         \\Refused while a public host still reaches the service: unpublish it
         \\first with 'artoo cf tunnel route rm HOST'. A route file not written
@@ -1201,7 +1248,7 @@ fn putReads(a: std.mem.Allocator, dump: []const u8, records: []const u8) ![9]tes
 
 const grafana_record = "{\"offset\":0,\"limit\":200,\"count\":1,\"totalCount\":1,\"data\":[{\"type\":\"A_RECORD\",\"id\":\"R9\",\"enabled\":true,\"domain\":\"search.apps.lab.example.com\",\"ipv4Address\":\"192.168.1.200\",\"ttlSeconds\":300}]}";
 
-test "svc add -n --health: a new service plans its health; the note names watch setup" {
+test "svc add -n --health: a new service plans its health; the note names what is probed" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1213,7 +1260,7 @@ test "svc add -n --health: a new service plans its health; the note names watch 
         "Plan · Add service search → naboo:8080",
         "route       (none) → naboo.lab.example.com:8080 (/etc/caddy/services/search.caddy on bespin)",
         "health      (none) → /v1/health, down if it says \"down\"",
-        "Run 'artoo watch setup' afterwards so the watchdog probes https://search.apps.lab.example.com/v1/health.",
+        "The probes request https://search.apps.lab.example.com/v1/health.",
         "artoo svc rm search",
     });
 }
@@ -1540,4 +1587,89 @@ test "svc add -y on a fenced guest: the fence opens before the route is written"
     try testing.expectEqualStrings("POST /api2/json/nodes/pve/qemu/200/agent/exec HTTP/1.1", g.request(last_rule + 1));
     try testing.expect(std.mem.find(u8, g.body(last_rule), "dport=3000") != null);
     try expectLines(g.h.stdout(), &.{ "fence naboo  (none) → IN ACCEPT tcp 3000 from 192.168.1.200", "open fence naboo", "answers HTTP 200" });
+}
+
+const watched_body = "{\"data\":[{\"vmid\":200,\"name\":\"bespin\",\"status\":\"running\",\"tags\":\"artoo;role-edge;ssh-jump\"},{\"vmid\":201,\"name\":\"naboo\",\"status\":\"running\",\"tags\":\"artoo\"},{\"vmid\":205,\"name\":\"scarif\",\"status\":\"running\",\"tags\":\"artoo;role-watch\"}]}";
+
+test "svc add -y: the watchdog's probes follow; one that does not answer leaves the service done" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const R = testkit.Gateway.FakeServer.Route;
+    const T = struct {
+        fn ok(match: []const u8, b: []const u8) R {
+            return .{ .match = match, .behavior = .{ .respond = .{ .body = b } } };
+        }
+        fn on(al: std.mem.Allocator, out: *std.ArrayList(R), vmid: []const u8, stdout: []const u8) !void {
+            try out.append(al, ok(try std.fmt.allocPrint(al, "/qemu/{s}/agent/exec ", .{vmid}), "{\"data\":{\"pid\":42}}"));
+            try out.append(al, ok(try std.fmt.allocPrint(al, "/qemu/{s}/agent/exec-status", .{vmid}), try agentBody(al, stdout)));
+        }
+    };
+    const pong = "{\"data\":{\"result\":{}}}";
+    const route = try render(a, test_domains, "grafana", "naboo", 3000);
+    const dump = try std.fmt.allocPrint(a, "==artoo== /etc/caddy/services/grafana.caddy\n{s}\n==caddy== active\n", .{route});
+    const record = "{\"offset\":0,\"limit\":200,\"count\":1,\"totalCount\":1,\"data\":[{\"type\":\"A_RECORD\",\"id\":\"R9\",\"enabled\":true,\"domain\":\"grafana.apps.lab.example.com\",\"ipv4Address\":\"192.168.1.200\",\"ttlSeconds\":300}]}";
+    for ([_]bool{ true, false }) |answers| {
+        var routes: std.ArrayList(R) = .empty;
+        try routes.appendSlice(a, &.{
+            T.ok("GET /api2/json/nodes/pve/qemu ", watched_body),
+            T.ok("/qemu/200/agent/ping ", pong),
+            T.ok("/qemu/200/config ", edge_cfg),
+        });
+        try T.on(a, &routes, "200", "==caddy== active\n");
+        try routes.appendSlice(a, &.{
+            T.ok("GET /api2/json/nodes/pve/qemu ", watched_body),
+            T.ok("/qemu/201/config ", naboo_cfg),
+            T.ok("/v1/sites?", sites_body),
+            T.ok("/dns/policies?", "{\"offset\":0,\"limit\":200,\"count\":0,\"totalCount\":0,\"data\":[]}"),
+        });
+        try T.on(a, &routes, "200", "");
+        try routes.append(a, T.ok("POST /v1/sites/S1/dns/policies", "{}"));
+        if (answers) {
+            try routes.append(a, T.ok("/qemu/205/agent/ping ", pong));
+            // The edge found twice, its address, the routes as they are now.
+            for (0..3) |_| try routes.append(a, T.ok("GET /api2/json/nodes/pve/qemu ", watched_body));
+            try routes.append(a, T.ok("/qemu/200/config ", edge_cfg));
+            try routes.append(a, T.ok("/qemu/200/agent/ping ", pong));
+            try T.on(a, &routes, "200", dump);
+            // Another hash there: the file is written and Alloy restarted.
+            try T.on(a, &routes, "205", "0123abcd\n");
+            try T.on(a, &routes, "205", "");
+            try T.on(a, &routes, "205", "");
+            // verify
+            try T.on(a, &routes, "200", dump);
+            try routes.append(a, T.ok("/dns/policies?", record));
+            try T.on(a, &routes, "200", "route yes\nhttp 200\n");
+        } else try routes.append(a, .{ .match = "/qemu/205/agent/ping ", .behavior = .{ .respond = .{ .status = 500, .body = "{\"data\":null,\"message\":\"QEMU guest agent is not running\\n\"}" } } });
+        var g: testkit.Gateway = undefined;
+        try g.initRoutes(routes.items);
+        defer g.deinit();
+        const code = g.h.run(&root, "svc add grafana naboo:3000 -y");
+        if (code != (if (answers) testkit.Exit.ok else testkit.Exit.partial)) {
+            for (0..g.sent()) |i| std.debug.print("{s}\n", .{g.request(i)});
+            std.debug.print("exit {s}\n--- out:\n{s}\n--- err:\n{s}\n", .{ @tagName(code), g.h.stdout(), g.h.stderr() });
+            return error.TestUnexpectedResult;
+        }
+        try expectLines(g.h.stdout(), &.{"watchdog    probes on scarif → https://grafana.apps.lab.example.com/ probed"});
+        if (answers) {
+            try testing.expectEqual(@as(usize, 0), g.srv.unused());
+            try expectLines(g.h.stdout(), &.{ "✓ update the watchdog's probes  done  scarif", "answers HTTP 200" });
+        } else try expectLines(g.h.stderr(), &.{ "the service is done, but the watchdog scarif may keep its old probes", "'artoo watch setup' updates them" });
+    }
+}
+
+test "svc: the watchdog drops the probe; a stopped one is named" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]bool{ true, false }) |up| {
+        var changes: std.ArrayList(ui.blocks.Change) = .empty;
+        var notes: std.ArrayList([]const u8) = .empty;
+        const w: vms.Vm = .{ .vmid = 205, .name = "scarif", .status = if (up) "running" else "stopped", .tags = "artoo;role-watch", .template = false, .cpus = null, .cpu = null, .mem = null, .maxmem = null, .maxdisk = null, .uptime = null, .lock = null };
+        try probesPlan(a, w, "without grafana", &changes, &notes);
+        try testing.expectEqual(@as(usize, if (up) 1 else 0), changes.items.len);
+        if (!up) try testing.expect(std.mem.find(u8, notes.items[0], "scarif is stopped and keeps its old probes; run 'artoo watch setup'") != null);
+        var l: exec.Ledger = .{};
+        try testing.expectEqual(up, (try addProbesStep(a, &l, w)) != null);
+    }
 }

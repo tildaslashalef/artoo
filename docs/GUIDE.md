@@ -414,7 +414,7 @@ change.
 ```console
 artoo svc add grafana naboo:3000 -n   # plan: edge route to naboo.lab.example.com:3000 + UniFi record
 artoo svc add grafana naboo:3000 -y   # → https://grafana.apps.lab.example.com/
-artoo svc set grafana hoth:3000 -y    # move it: route only; name and record stay
+artoo svc set grafana hoth:3000 -y    # move it: route and probe; name and record stay
 artoo svc rm grafana --yes --confirm grafana
 ```
 
@@ -428,9 +428,11 @@ artoo svc rm grafana --yes --confirm grafana
   path, and optionally a literal text that means down:
   `svc add search hoth:8080 --health /v1/health --health-down
   '"down"'`. Both live in the route file; the edge's and the watchdog's
-  probes use them. Run `watch setup` afterwards so the watchdog probes
-  the change. Without `--health`, `add` and `set` keep a route's health;
+  probes use them. Without `--health`, `add` and `set` keep a route's health;
   `--health /` resets it.
+- `add`, `set` and `rm` also update the watchdog's probes, so a new
+  service alerts when it is down. If only that step fails, the service
+  works; run `watch setup`.
 - `svc rm` refuses while a public name points at the service.
 
 ## 8. Publish a service on the internet (SPEC §14)
@@ -568,7 +570,7 @@ export. Nothing phones home, and nothing of it is public.
 
 ```console
 artoo watch status          # blocked telemetry first, then pins, services, every guest's freshness
-artoo watch setup -n|-y     # converge the VM; re-run after 'svc add' or a health change
+artoo watch setup -n|-y     # converge the VM; svc add|set|rm update its probes themselves
 artoo watch enroll --all    # Alloy on existing guests (vm new enrolls new ones; skips no-watch guests)
 artoo watch forget HOST     # metrics of a guest removed without 'vm rm', so its alerts resolve
 artoo watch secret grafana  # Grafana's admin password: operator's terminal, hidden prompt
@@ -578,7 +580,7 @@ artoo watch secret phone    # the phone's ntfy login (bcrypt made on the worksta
 - **Build** (each step under the approved plan): `vm new scarif --role
   watch --size medium --ssh-jump --ip <pool address>`, `vm set scarif
   onboot=yes`, `watch setup`, `svc add grafana scarif:3000`, `svc add
-  ntfy scarif:2586`, `watch setup` again (to probe the two names), both
+  ntfy scarif:2586` (each adds its probe), both
   `watch secret`s, `watch enroll --all`. Then the operator runs
   `PVE_SSH=root@192.168.1.10 scripts/pve-metrics.sh <scarif's address>`
   (a host change: it needs `Sys.Modify`, which artoo's token lacks).
