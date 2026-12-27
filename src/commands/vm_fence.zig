@@ -1055,9 +1055,9 @@ test "vm verify: sudo without a password on a fenced guest tagged sudo-agent, wi
         });
         // Every guest check answers "exit 0, no output" (sudo -n works);
         // then Alloy's, then the names of the private keys.
-        for (0..14) |i| try routes.appendSlice(a, &.{
+        for (0..15) |i| try routes.appendSlice(a, &.{
             ok("POST /api2/json/nodes/pve/qemu/201/agent/exec ", pid),
-            ok("/qemu/201/agent/exec-status", try agentOut(a, if (i == 13) case.keys else "")),
+            ok("/qemu/201/agent/exec-status", try agentOut(a, if (i == 14) case.keys else "")),
         });
         const reads = try onReads(a, list, read_cfg, all_options, rules_read, "{\"data\":[{\"name\":\"ipfilter-net0\"}]}");
         try routes.appendSlice(a, reads[0 .. reads.len - 1]);

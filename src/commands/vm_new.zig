@@ -41,6 +41,8 @@ const watch = @import("watch.zig");
 const rex_setup = @import("../rex/setup.zig");
 const rex_guest = @import("../rex/guest.zig");
 const permissions = @import("../rex/permissions.zig");
+const ssh_keys = @import("../guest/keys.zig");
+const vm_keys = @import("vm_keys.zig");
 const k = @import("node.zig");
 
 const Context = app.Context;
@@ -189,7 +191,7 @@ fn publicKeys(ctx: *Context) !PublicKeys {
 
 /// One OpenSSH public key line from the file at `path` (`what` names
 /// the config key in errors). A private key is refused, never echoed.
-fn keyLine(ctx: *Context, path: []const u8, what: []const u8) ![]const u8 {
+pub fn keyLine(ctx: *Context, path: []const u8, what: []const u8) ![]const u8 {
     const p = files.expandHome(ctx.arena, ctx.env, path) catch
         return ctx.fail(error.ConfigInvalid, "HOME is not set; cannot read {s}", .{what});
     const raw = std.Io.Dir.cwd().readFileAlloc(ctx.io, p, ctx.arena, .limited(16 * 1024)) catch |err| switch (err) {
@@ -733,7 +735,7 @@ fn hashOf(ctx: *Context, buf: *[crypt.hash_buf_len]u8, pw: []const u8) ![]const 
     return ctx.arena.dupe(u8, h);
 }
 
-fn firstLine(s: []const u8) []const u8 {
+pub fn firstLine(s: []const u8) []const u8 {
     const t = std.mem.trim(u8, s, " \r\n");
     return t[0 .. std.mem.findScalar(u8, t, '\n') orelse t.len];
 }
@@ -978,6 +980,7 @@ pub fn runChecks(ctx: *Context, c: *pve.Client, v: vms.Vm, cfg: Value, no_dns: b
         .{ .name = "payload files", .argv = &.{ "sh", "-c", try payloadScript(a, user) }, .judge = judgePayload },
         .{ .name = "sudo", .argv = &.{ "sh", "-c", try scripts.sudo(a, user) }, .judge = judgeSudo },
         .{ .name = "sshd hardening", .argv = &.{ "sh", "-c", scripts.sshd }, .judge = judgeSshd },
+        .{ .name = "SSH keys", .argv = &.{ "sh", "-c", ssh_keys.read_script, "sh", user }, .judge = vm_keys.judge },
         .{ .name = "Ghostty terminfo", .argv = &.{ "sh", "-c", try scripts.terminfo(a, user) }, .judge = judgeTerminfo },
         .{ .name = "tools", .argv = &.{ "sh", "-c", if (edge) scripts.tools_edge else scripts.tools }, .judge = judgeTools },
         if (edge and tailnet)
@@ -1602,13 +1605,15 @@ pub const verify = struct {
         \\                shell, home and files; sudo asks for a password
         \\                and no group (lxd, docker, ...) gives root without
         \\                one, or the guest is sandboxed and tagged
-        \\                sudo-agent; sshd allows no root or password login; terminfo and baseline tools; Tailscale
-        \\                installed, and enrolled only as a tagged node
-        \\                without routes or Tailscale SSH (on guests tagged
-        \\                tailnet); security updates without automatic
-        \\                reboot; a pending reboot (warning); enrolled with
-        \\                the watchdog, when one exists (not for guests
-        \\                tagged no-watch)
+        \\                sudo-agent; sshd allows no root or password
+        \\                login; the guest user's SSH keys are ones the
+        \\                config lists (any other: a warning); terminfo and
+        \\                baseline tools; Tailscale installed, and enrolled
+        \\                only as a tagged node without routes or Tailscale
+        \\                SSH (on guests tagged tailnet); security updates
+        \\                without automatic reboot; a pending reboot
+        \\                (warning); enrolled with the watchdog, when one
+        \\                exists (not for guests tagged no-watch)
         \\  from here     SSH login with the pinned host key; the DNS record
         \\                on UniFi and the gateway's answer
         \\
@@ -2060,6 +2065,7 @@ test "vm new: address from the pool, clone, cloud-init config, waits, pinned hos
         r(pid),                                                                                                                    r(try execStatus(a, 0, payload_out.items, "")),
         r(pid),                                                                                                                    r(try execStatus(a, 1, "artoo adm cdrom sudo dip\n", "sudo: a password is required\n")),
         r(pid),                                                                                                                    r(try execStatus(a, 0, "permitrootlogin no\npasswordauthentication no\nkexalgorithms mlkem768x25519-sha256,sntrup761x25519-sha512\n", "")),
+        r(pid),                                                                                                                    r(try execStatus(a, 0, "sshd none\nfile no\nlist no\nsecond no\n==revoked==\n\n==keys==\n" ++ ssh_keys.samples.one ++ " me@mac\n" ++ ssh_keys.samples.two ++ " root@pve-guests\n", "")),
         r(pid),                                                                                                                    r(try execStatus(a, 0, "256\n", "")),
         r(pid),                                                                                                                    r(try execStatus(a, 0, "", "")),
         r(pid),                                                                                                                    r(try execStatus(a, 0, "{\"BackendState\":\"NeedsLogin\"}", "")),
@@ -2071,9 +2077,9 @@ test "vm new: address from the pool, clone, cloud-init config, waits, pinned hos
     });
     defer g.deinit();
     try g.tmp.dir.createDirPath(testing.io, ".ssh");
-    try g.tmp.dir.writeFile(testing.io, .{ .sub_path = ".ssh/id_ed25519.pub", .data = "ssh-ed25519 AAAAkey me@mac\n" });
+    try g.tmp.dir.writeFile(testing.io, .{ .sub_path = ".ssh/id_ed25519.pub", .data = ssh_keys.samples.one ++ " me@mac\n" });
     try g.tmp.dir.createDirPath(testing.io, ".artoo/keys");
-    try g.tmp.dir.writeFile(testing.io, .{ .sub_path = ".artoo/keys/pve.pub", .data = "ssh-ed25519 AAAAother root@pve-guests\n" });
+    try g.tmp.dir.writeFile(testing.io, .{ .sub_path = ".artoo/keys/pve.pub", .data = ssh_keys.samples.two ++ " root@pve-guests\n" });
     try g.tmp.dir.writeFile(testing.io, .{ .sub_path = ".artoo/config.json", .data = "{\"schema_version\":1,\"guests\":{\"extra_ssh_keys\":\"~/.artoo/keys/pve.pub\"}}\n" });
     const home = g.h.env.get("HOME").?;
     var fake: FakeRunner = .{ .arena = a };
@@ -2104,7 +2110,7 @@ test "vm new: address from the pool, clone, cloud-init config, waits, pinned hos
     const put = g.body(14);
     for ([_][]const u8{
         "cores=2&memory=2048&ciuser=artoo&cipassword=%246%24",
-        "&sshkeys=ssh-ed25519%2520AAAAkey%2520me%2540mac%250Assh-ed25519%2520AAAAother%2520root%2540pve-guests&ipconfig0=ip%3D192.168.1.204%2F24%2Cgw%3D192.168.1.1&nameserver=192.168.1.1",
+        "&sshkeys=ssh-ed25519%2520AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB%2520me%2540mac%250Assh-ed25519%2520AAAAC3NzaC1lZDI1NTE5AAAAIAICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIC%2520root%2540pve-guests&ipconfig0=ip%3D192.168.1.204%2F24%2Cgw%3D192.168.1.1&nameserver=192.168.1.1",
         "&searchdomain=lab.example.com&cicustom=vendor%3Dlocal%3Asnippets%2Fartoo-vendor-0123456789ab.yaml&tags=artoo%3Brole-web&digest=d1",
     }) |want| {
         if (std.mem.find(u8, put, want) == null) {
@@ -2136,6 +2142,7 @@ test "vm new: address from the pool, clone, cloud-init config, waits, pinned hos
         "client record  (none) → test-01, Fixed IP 192.168.1.204 on UniFi (the VM's MAC)\n",
         "UniFi client            ✓ ok           test-01, Fixed IP 192.168.1.204",
         "sudo                    ✓ ok           asks for a password\n",
+        "SSH keys                ✓ ok           2, all in the config\n",
         "unattended updates      ✓ ok           security daily, no auto-reboot, not run yet",
         "config pending          ✓ ok           none\n",
         "pending updates         ✓ ok           none\n",

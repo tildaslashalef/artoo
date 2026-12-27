@@ -76,6 +76,8 @@ test {
     _ = @import("vm_new.zig");
     _ = @import("vm_upgrade.zig");
     _ = @import("vm_password.zig");
+    _ = @import("vm_keys.zig");
+    _ = @import("../guest/keys.zig");
     _ = @import("snapguard.zig");
     _ = @import("vm_ssh.zig");
     _ = @import("../guest/ssh_config.zig");
