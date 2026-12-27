@@ -186,7 +186,6 @@ It needs Zig 0.17.
 make            # debug build
 make test       # tests, zig fmt --check, Linux cross-builds, leak check
 make install    # ReleaseSafe → ~/.local/bin/artoo, plus fish completion
-make hooks      # the commit-msg hook contributors use
 ```
 
 ## Documents
