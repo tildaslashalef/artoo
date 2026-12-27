@@ -52,6 +52,7 @@ pub fn judge(ctx: *Context, r: agent.Result, _: []const u8, _: []const u8) !Chec
     const s = try keys.parseState(a, r.out) orelse return row(.failed, "the keys could not be read (unexpected answer)");
     // Without its file sshd refuses every key.
     if (s.revocations) |p| if (!s.present) return row(.failed, try std.fmt.allocPrint(a, "sshd takes revoked keys from {s}, which does not exist, so it refuses every key", .{try k.clean(ctx, p)}));
+    if (s.inForce()) if (s.revoked) |l| if (l.bad > 0) return row(.failed, try std.fmt.allocPrint(a, "{s} has {d} line{s} sshd cannot read, so it refuses every key", .{ keys.revoked_path, l.bad, if (l.bad == 1) "" else "s" }));
     const revoked: usize = if (s.revoked) |l| l.keys.len else 0;
     if (revoked > 0 and !s.inForce()) return row(.failed, try std.fmt.allocPrint(a, "{s} lists {d} revoked, but sshd does not read it, so {s} accepted again if put back", .{ keys.revoked_path, revoked, if (revoked == 1) "the key is" else "the keys are" }));
 
@@ -101,7 +102,10 @@ pub fn proxmoxKeys(ctx: *Context, cfg: std.json.Value) !keys.Parsed {
 /// Run as root with the guest user, the key's type, the key and
 /// `forget_script`. The list exists before sshd is told to read it, since
 /// sshd refuses every key without it; the key leaves `authorized_keys`
-/// last. A drop-in sshd does not take is removed again.
+/// last. A line sshd cannot read would make it refuse every key too, and
+/// `sshd -t` passes both, so every line goes through `ssh-keygen` first.
+/// Exit 3: nothing is in force that was not before. Exit 5: the key is
+/// revoked, but its line is still in `authorized_keys`.
 const revoke_script =
     \\set -eu
     \\list=
@@ -117,6 +121,10 @@ const revoke_script =
     \\trap 'rm -f "$tmp"' EXIT
     \\if [ $had = yes ]; then awk 1 "$list" > "$tmp"; fi
     \\awk -v b="$3" '$2 == b { f = 1 } END { exit !f }' "$tmp" || printf '%s %s\n' "$2" "$3" >> "$tmp"
+    \\while IFS= read -r line; do
+    \\  case $line in '' | '#'*) continue ;; esac
+    \\  printf '%s\n' "$line" | ssh-keygen -l -f - >/dev/null 2>&1 || { echo "a line in $list would not be a key to sshd, which would then refuse every key; nothing was changed" >&2; exit 3; }
+    \\done < "$tmp"
     \\chmod 0644 "$tmp"
     \\mv -f "$tmp" "$list"
     \\new=no
@@ -126,16 +134,16 @@ const revoke_script =
     \\  mv -f "$conf.new" "$conf"
     \\fi
     \\good=yes
-    \\[ "$(sshd -G 2>/dev/null | sed -n 's/^[Rr]evoked[Kk]eys //p' | head -n 1)" = "$list" ] || good=no
+    \\[ "$(sshd -G -C "user=$1,host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport=22" 2>/dev/null | sed -n 's/^[Rr]evoked[Kk]eys //p' | head -n 1)" = "$list" ] || good=no
     \\if [ $good = yes ] && [ -d /run/sshd ]; then sshd -t || good=no; fi
+    \\if [ $good = yes ] && systemctl is-active --quiet ssh.service; then systemctl reload ssh.service || good=no; fi
     \\if [ $good = no ]; then
     \\  if [ $new = yes ]; then rm -f "$conf"; fi
     \\  if [ $new = yes ] && [ $had = no ]; then rm -f "$list"; fi
-    \\  echo 'sshd does not take the list of revoked keys; authorized_keys is unchanged' >&2
+    \\  echo 'sshd does not take the list of revoked keys, or did not reload; authorized_keys is unchanged' >&2
     \\  exit 3
     \\fi
-    \\if systemctl is-active --quiet ssh.service; then systemctl reload ssh.service; fi
-    \\runuser -u "$1" -- sh -c "$4" sh "$h/.ssh/authorized_keys" "$3"
+    \\timeout 20 runuser -u "$1" -- sh -c "$4" sh "$h/.ssh/authorized_keys" "$3" || exit 5
     \\
 ;
 
@@ -227,6 +235,7 @@ const RmOp = struct {
         op.key = try op.find(ctx, found.items, mine);
         op.label = try k.clean(ctx, try op.key.label(a));
         op.listed_in = null;
+        const own = mine[0].key;
         for (mine) |m| if (m.key.same(op.key)) {
             if (m.own) return ctx.fail(error.Refused, "{s} is the key this machine logs in to guests with (guests.ssh_public_key); remove it from a machine that uses another", .{op.label});
             op.listed_in = m.path;
@@ -243,13 +252,9 @@ const RmOp = struct {
                 try current.append(a, g.name);
                 continue;
             }
-            if (g.holds(op.key) and g.state.working(op.key) == 0)
-                return ctx.fail(error.Refused, "{s} is the only key that logs in to {s}; nothing was changed — install another there first", .{ op.label, g.name });
-            // A login that already fails could not show afterwards that the
-            // guest still accepts this machine.
-            if (try vm_new.loginRefusal(ctx, g.vm.name, g.address, g.tags)) |why| {
-                if (op.vm != null) return ctx.fail(error.Refused, "this machine cannot log in to {s} ({s}), so the change could not be checked; 'artoo vm verify {s}'", .{ g.name, why, g.name });
-                try skipped.append(a, try std.fmt.allocPrint(a, "{s} (this machine cannot log in: {s})", .{ g.name, why }));
+            if (try blocker(ctx, g, op.key, own)) |why| {
+                if (op.vm != null) return ctx.fail(error.Refused, "{s}: {s}; nothing was changed", .{ g.name, why });
+                try skipped.append(a, try std.fmt.allocPrint(a, "{s} ({s})", .{ g.name, why }));
                 continue;
             }
             try fp.print(a, "|{d}:{}:{}", .{ g.vm.vmid, g.holds(op.key), g.state.inForce() });
@@ -260,6 +265,20 @@ const RmOp = struct {
         op.skipped = skipped.items;
         op.copies = copies.items;
         op.fp = fp.items;
+    }
+
+    /// Why the key cannot be taken off a guest safely, or null. One guest's
+    /// reason never holds the others back.
+    fn blocker(ctx: *Context, g: Guest, key: keys.Key, own: keys.Key) !?[]const u8 {
+        const a = ctx.arena;
+        if (g.holds(key) and g.state.working(key) == 0) return "it is the only key that logs in there; install another first";
+        // ssh may offer other keys the user's own config names, the one
+        // being removed among them: only the file shows that ours works.
+        if (!g.holds(own) or g.state.isRevoked(own)) return "this machine's own key (guests.ssh_public_key) does not log in there";
+        // A login that already fails could not show afterwards that the
+        // guest still accepts this machine.
+        const why = try vm_new.loginRefusal(ctx, g.vm.name, g.address, g.tags) orelse return null;
+        return try std.fmt.allocPrint(a, "this machine cannot log in now, so the change could not be checked: {s}", .{why});
     }
 
     const Read = union(enum) { guest: Guest, skip: []const u8 };
@@ -311,7 +330,7 @@ const RmOp = struct {
         const a = ctx.arena;
         const skipped = try std.mem.join(a, "; ", op.skipped);
         if (op.todo.len == 0) return ctx.fail(error.NoChange, "nothing to remove: {s}{s}{s}", .{
-            if (op.current.len > 0) try std.fmt.allocPrint(a, "{s} is already revoked on {s}", .{ op.label, try std.mem.join(a, ", ", op.current) }) else "no guest was read",
+            if (op.current.len > 0) try std.fmt.allocPrint(a, "{s} is already revoked on {s}", .{ op.label, try std.mem.join(a, ", ", op.current) }) else "no guest to change",
             if (skipped.len > 0) "; skipped: " else "",
             skipped,
         });
@@ -347,36 +366,69 @@ const RmOp = struct {
     }
 
     /// One guest after another; the first that fails, or that stops
-    /// accepting this machine, ends the run.
+    /// accepting this machine, ends the run. A line that stays in
+    /// `authorized_keys` does not: the key is refused there already, and
+    /// that file is the guest user's to block.
     pub fn send(op: *RmOp, ctx: *Context) !void {
+        const a = ctx.arena;
         const l = &op.ledger;
-        for (op.todo) |*g| g.step = try l.add(ctx.arena, g.name);
+        for (op.todo) |*g| g.step = try l.add(a, g.name);
+        var stayed: std.ArrayList([]const u8) = .empty;
         for (op.todo, 0..) |g, i| {
-            op.revoke(ctx, g) catch |err| {
+            const left = op.revoke(ctx, g) catch |err| {
                 if (err == error.OutOfMemory or err == error.Canceled) return err;
                 const why = ctx.diag orelse @errorName(err);
                 const rest = op.todo.len - i - 1;
-                const tail = if (rest > 0) try std.fmt.allocPrint(ctx.arena, "; stopped, {d} more not touched", .{rest}) else "";
-                if (err == error.OutcomeUnknown or err == error.Network or err == error.WaitTimeout) {
+                const tail = if (rest > 0) try std.fmt.allocPrint(a, "; stopped, {d} more not touched", .{rest}) else "";
+                if (err == error.OutcomeUnknown) {
                     l.set(g.step, .unknown, "");
                     return ctx.fail(error.OutcomeUnknown, "the outcome on {s} is unknown ({s}){s}; 'artoo vm verify {s}' shows it, and running this again is safe", .{ g.name, why, tail, g.name });
                 }
                 l.set(g.step, .failed, "");
                 return ctx.fail(error.Partial, "{s}: {s}{s}", .{ g.name, why, tail });
             };
-            l.set(g.step, .done, if (g.holds(op.key)) "removed and revoked" else "revoked");
+            if (left) |why| {
+                l.set(g.step, .failed, "revoked, but still in authorized_keys");
+                try stayed.append(a, try std.fmt.allocPrint(a, "{s} ({s})", .{ g.name, why }));
+            } else l.set(g.step, .done, if (g.holds(op.key)) "removed and revoked" else "revoked");
         }
+        if (stayed.items.len > 0) return ctx.fail(error.Partial, "sshd refuses the key on every guest of the plan, but its line stays in authorized_keys on {s}", .{try std.mem.join(a, "; ", stayed.items)});
     }
 
-    fn revoke(op: *RmOp, ctx: *Context, g: Guest) !void {
-        const r = try agent.exec(op.c, g.vm.vmid, &.{ "sh", "-c", revoke_script, "sh", op.user, op.key.kind, op.key.blob, forget_script }, null, 60_000);
-        if (!r.ok()) return ctx.fail(error.TaskFailed, "the key was not fully removed (exit {?d}): {s}", .{ r.code, try k.clean(ctx, vm_new.firstLine(r.err)) });
-        // sshd starts itself again on a reload: allow it a moment.
+    /// Null when the key is gone and revoked; else why its line stays.
+    fn revoke(op: *RmOp, ctx: *Context, g: Guest) !?[]const u8 {
+        const r = try op.runRevoke(ctx, g);
+        const why = try k.clean(ctx, vm_new.firstLine(r.err));
+        if (r.code == 3) return ctx.fail(error.TaskFailed, "{s}", .{why});
+        // Whatever else happened, sshd may have changed.
         var tries: usize = 0;
-        while (try vm_new.loginRefusal(ctx, g.vm.name, g.address, g.tags)) |why| : (tries += 1) {
-            if (tries >= login_retries) return ctx.fail(error.TaskFailed, "it no longer accepts this machine's login ({s}); to undo, on the Proxmox host: 'qm guest exec {d} -- rm {s}', then 'qm guest exec {d} -- systemctl reload ssh'", .{ why, g.vm.vmid, keys.dropin_path, g.vm.vmid });
+        while (try vm_new.loginRefusal(ctx, g.vm.name, g.address, g.tags)) |said| : (tries += 1) {
+            // sshd starts itself again on a reload: allow it a moment.
+            if (tries >= login_retries) return ctx.fail(error.TaskFailed, "it no longer accepts this machine's login ({s}); to undo, on the Proxmox host: 'qm guest exec {d} -- rm {s}', then 'qm guest exec {d} -- systemctl reload ssh'", .{ said, g.vm.vmid, keys.dropin_path, g.vm.vmid });
             try ctx.io.sleep(.fromMilliseconds(@intCast(ctx.test_hooks.poll_ms orelse 1000)), .awake);
         }
+        if (r.ok()) return null;
+        if (r.code == 5) return if (why.len > 0) why else "the guest user's file could not be changed";
+        return ctx.fail(error.TaskFailed, "the key was not fully removed (exit {?d}): {s}", .{ r.code, why });
+    }
+
+    /// The one write. Once it may have reached the guest, an error says
+    /// nothing about what the script did.
+    fn runRevoke(op: *RmOp, ctx: *Context, g: Guest) !agent.Result {
+        const argv = [_][]const u8{ "sh", "-c", revoke_script, "sh", op.user, op.key.kind, op.key.blob, forget_script };
+        const pid = agent.start(op.c, g.vm.vmid, &argv, null) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled, error.Usage, error.AuthFailed, error.PermissionDenied, error.NotFound, error.Refused => |e| return e,
+            else => return unknown(ctx, err),
+        };
+        return agent.wait(op.c, g.vm.vmid, pid, "vm keys rm", 60_000, null) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            else => return unknown(ctx, err),
+        };
+    }
+
+    fn unknown(ctx: *Context, err: anyerror) error{OutcomeUnknown} {
+        if (ctx.diag == null) ctx.diag = @errorName(err);
+        return error.OutcomeUnknown;
     }
 
     pub fn verify(op: *RmOp, ctx: *Context) !bool {
@@ -430,10 +482,11 @@ pub const rm = struct {
         \\first guest where it does not. The old authorized_keys is kept
         \\beside the new one. Open sessions are not closed.
         \\
-        \\Refused: the key this machine logs in with, and a key without which
-        \\nothing could log in to a guest. --all covers every artoo guest, the
-        \\edge, the router and the watchdog too; guests that are stopped, do
-        \\not answer or do not accept this machine now are named and skipped.
+        \\Refused: the key this machine logs in with, and a guest where no
+        \\other key would be left or that does not accept this machine's own
+        \\key now. --all covers every artoo guest, the edge, the router and
+        \\the watchdog too, and names and skips such guests and those that
+        \\are stopped or do not answer.
         \\The configuration, Proxmox and the gateway are not changed.
     ;
     pub const positionals = [_]cli.Positional{
@@ -503,6 +556,7 @@ test "the SSH keys row: unlisted, revoked and back, not in force, sshd's file go
         .{ .r = .{ .code = 0, .err = "", .out = try answer(a, path, true, samples.three ++ "\n", samples.one ++ "\n" ++ samples.three ++ "\n") }, .want = try std.fmt.allocPrint(a, "warning|revoked but back in authorized_keys, refused by sshd: {s}\n", .{old}) },
         .{ .r = .{ .code = 0, .err = "", .out = try answer(a, "none", false, samples.three ++ "\n", samples.one ++ "\n") }, .want = "failed|" ++ path ++ " lists 1 revoked, but sshd does not read it, so the key is accepted again if put back\n" },
         .{ .r = .{ .code = 0, .err = "", .out = try answer(a, path, false, null, samples.one ++ "\n") }, .want = "failed|sshd takes revoked keys from " ++ path ++ ", which does not exist, so it refuses every key\n" },
+        .{ .r = .{ .code = 0, .err = "", .out = try answer(a, path, true, samples.three ++ "\nssh-dss AAAA\n", samples.one ++ "\n") }, .want = "failed|" ++ path ++ " has 1 line sshd cannot read, so it refuses every key\n" },
         .{ .r = .{ .code = 1, .err = "no home for the guest user\n", .out = "" }, .want = "failed|no home for the guest user\n" },
         .{ .r = .{ .code = 0, .err = "", .out = "" }, .want = "failed|the keys could not be read (unexpected answer)\n" },
     }) |case| {
@@ -650,6 +704,52 @@ test "vm keys rm: stops at the first guest that no longer accepts this machine, 
     try testing.expectEqual(@as(usize, 0), g.srv.unused());
 }
 
+test "vm keys rm --all: a line that stays, or a guest left out, does not hold the others back" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const four = try std.mem.replaceOwned(u8, a, three_guests, "{\"vmid\":203,\"name\":\"scarif\",\"status\":\"stopped\"", "{\"vmid\":203,\"name\":\"scarif\",\"status\":\"running\"");
+    const held = try answer(a, "none", false, null, samples.one ++ "\n" ++ samples.three ++ " old@laptop\n");
+    var routes: std.ArrayList(R) = .empty;
+    try routes.append(a, ok("GET /api2/json/nodes/pve/qemu ", four));
+    try routes.appendSlice(a, try guestReads(a, 201, "", held));
+    try routes.appendSlice(a, try guestReads(a, 202, "", held));
+    // Its user left only the key being removed.
+    try routes.appendSlice(a, try guestReads(a, 203, "", try answer(a, "none", false, null, samples.three ++ " old@laptop\n")));
+    try routes.appendSlice(a, try execRoutes(a, 201, 5, "", "mktemp: Permission denied\n"));
+    try routes.appendSlice(a, try execRoutes(a, 202, 0, "", ""));
+    var g: testkit.Gateway = undefined;
+    try g.initRoutes(routes.items);
+    defer g.deinit();
+    try homeKeys(&g);
+    var logins: Logins = .{};
+    g.h.hooks.runner = logins.runner();
+    try testing.expectEqual(Exit.partial, g.h.run(&test_root, "vm keys rm old@laptop --all --yes --confirm every-guest"));
+    try expectAll(g.h.stdout(), &.{"scarif (it is the only key that logs in there; install another first)"});
+    try expectAll(g.h.stderr(), &.{"its line stays in authorized_keys on naboo (mktemp: Permission denied)"});
+    try testing.expectEqual(@as(usize, 0), g.srv.unused());
+    try testing.expectEqual(@as(usize, 4), logins.calls);
+}
+
+test "vm keys rm: an agent that stops answering after the write leaves the outcome unknown" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var routes: std.ArrayList(R) = .empty;
+    try routes.append(a, ok("GET /api2/json/nodes/pve/qemu ", three_guests));
+    try routes.appendSlice(a, try guestReads(a, 201, "", try answer(a, "none", false, null, samples.one ++ "\n" ++ samples.three ++ " old@laptop\n")));
+    try routes.append(a, ok("/qemu/201/agent/exec ", "{\"data\":{\"pid\":43}}"));
+    try routes.append(a, .{ .match = "/qemu/201/agent/exec-status", .behavior = .{ .respond = .{ .status = 500, .body = "{\"data\":null,\"message\":\"QEMU guest agent is not running\\n\"}" } } });
+    var g: testkit.Gateway = undefined;
+    try g.initRoutes(routes.items);
+    defer g.deinit();
+    try homeKeys(&g);
+    var logins: Logins = .{};
+    g.h.hooks.runner = logins.runner();
+    try testing.expectEqual(Exit.unknown, g.h.run(&test_root, "vm keys rm old@laptop naboo --yes --confirm naboo"));
+    try expectAll(g.h.stderr(), &.{ "the outcome on naboo is unknown", "running this again is safe" });
+}
+
 test "vm keys rm: refusals change nothing" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -660,10 +760,11 @@ test "vm keys rm: refusals change nothing" {
         .{ .state = both, .args = "x naboo", .want = "is the key this machine logs in to guests with" },
         .{ .state = both, .args = "twin naboo", .want = "more than one key has the comment 'twin'" },
         .{ .state = both, .args = "nobody naboo", .code = .usage, .want = "no key 'nobody' on naboo" },
-        .{ .state = try answer(a, "none", false, null, samples.three ++ " old\n"), .args = "old naboo", .want = "is the only key that logs in to naboo" },
+        .{ .state = try answer(a, "none", false, null, samples.three ++ " old\n"), .args = "old naboo", .want = "naboo: it is the only key that logs in there" },
+        .{ .state = try answer(a, "none", false, null, samples.two ++ " tablet\n" ++ samples.three ++ " old\n"), .args = "old naboo", .want = "naboo: this machine's own key (guests.ssh_public_key) does not log in there" },
         .{ .state = try answer(a, "/etc/ssh/mine", true, null, samples.three ++ " old\n"), .args = "old naboo", .want = "takes revoked keys from /etc/ssh/mine" },
         .{ .state = try answer(a, path, true, samples.three ++ " \n", samples.one ++ "\n"), .args = "~/.ssh/old.pub naboo", .want = "is already revoked on naboo" },
-        .{ .state = both, .args = "~/.ssh/old.pub naboo", .fail_from = 0, .want = "this machine cannot log in to naboo (Permission denied (publickey).)" },
+        .{ .state = both, .args = "~/.ssh/old.pub naboo", .fail_from = 0, .want = "naboo: this machine cannot log in now, so the change could not be checked: Permission denied (publickey)." },
     }) |case| {
         var routes: std.ArrayList(R) = .empty;
         try routes.append(a, ok("GET /api2/json/nodes/pve/qemu ", three_guests));
@@ -701,6 +802,7 @@ test "the guest scripts, run by sh against stand-ins for sshd and the system" {
     const tools = [_][2][]const u8{
         .{ "getent", "#!/bin/sh\necho \"$2:x:1000:1000::DIR/home:/bin/sh\"\n" },
         .{ "runuser", "#!/bin/sh\nshift 3\nexec \"$@\"\n" },
+        .{ "timeout", "#!/bin/sh\nshift\nexec \"$@\"\n" },
         .{ "systemctl", "#!/bin/sh\necho \"$*\" >> DIR/calls\n" },
         .{ "sshd", "#!/bin/sh\n[ \"$1\" = -G ] || exit 0\nr=none\nif [ ! -e DIR/deaf ] && [ -f DIR/etc/sshd_config.d/10-artoo-revoked.conf ]; then r=$(sed -n 's/^RevokedKeys //p' DIR/etc/sshd_config.d/10-artoo-revoked.conf); fi\necho \"port 22\"\necho \"revokedkeys $r\"\n" },
     };
@@ -755,6 +857,18 @@ test "the guest scripts, run by sh against stand-ins for sshd and the system" {
     // Never the last key: revoked, but the file is left alone.
     try tmp.dir.writeFile(testing.io, .{ .sub_path = file, .data = samples.three ++ " old\n" });
     const last = try sh(a, path, revoke, &args);
-    try testing.expectEqual(@as(?u8, 4), last.code);
+    try testing.expectEqual(@as(?u8, 5), last.code);
     try testing.expectEqualStrings(samples.three ++ " old\n", try tmp.dir.readFileAlloc(testing.io, file, a, .limited(4096)));
+
+    // A line sshd cannot read never reaches the list.
+    const cut = try sh(a, path, revoke, &.{ "artoo", "ssh-ed25519", "AAAAC3NzaC1lZDI1NTE5AAAAIAEC", forget_script });
+    try testing.expectEqual(@as(?u8, 3), cut.code);
+    try testing.expectEqualStrings(samples.three ++ "\n", try tmp.dir.readFileAlloc(testing.io, list, a, .limited(4096)));
+
+    // authorized_keys that is no file: refused, not waited for.
+    try tmp.dir.deleteFile(testing.io, file);
+    try tmp.dir.createDirPath(testing.io, file);
+    const odd = try sh(a, path, read, &.{"artoo"});
+    try testing.expectEqual(@as(?u8, 1), odd.code);
+    try expectAll(odd.stderr, &.{"authorized_keys is not a regular file"});
 }

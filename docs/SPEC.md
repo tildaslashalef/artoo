@@ -930,7 +930,7 @@ the last column says otherwise. Any failure → exit 8.
 | user account | the guest user's shell is fish; its home and the payload files are owned by it | |
 | sudo | `sudo -n` refused for the guest user, who is in no group that gives root without a password (`lxd`, `incus-admin`, `docker`, `disk`; the detail names it); a `NOPASSWD` rule for named commands only is not judged. Tagged `sudo-agent` (§9.1): `sudo -n` works and the guest is `sandboxed` (§18.6), judged by this run's fence check and the private keys in the guest user's `~/.ssh`, looked for as root; on any other guest it fails, saying why (not fenced, the fence does not hold, the keys it holds) | warning: tagged `sudo-agent`, but sudo asks for a password |
 | sshd | `sshd -G` shows no root and no password login, and only ML-KEM or sntrup key exchange | warning: a key exchange that also accepts a classical method (a guest made before §9.1 limited it; the detail names the methods), or none read |
-| SSH keys | every key in the guest user's `~/.ssh/authorized_keys` is one the config lists (`guests.ssh_public_key`, `guests.extra_ssh_keys`), compared by key, not comment; the detail counts them and names listed keys the guest lacks, which is no fault. Fails when sshd's `RevokedKeys` names a file that does not exist (sshd then refuses every key), or when artoo's list of revoked keys on the guest is not the one sshd reads | warning: a key the config does not list, by comment and fingerprint; a revoked key back in the file; a line sshd does not accept; no key at all; content in `~/.ssh/authorized_keys2`; the config's own key files not readable |
+| SSH keys | every key in the guest user's `~/.ssh/authorized_keys` is one the config lists (`guests.ssh_public_key`, `guests.extra_ssh_keys`), compared by key, not comment; the detail counts them and names listed keys the guest lacks, which is no fault. Fails when sshd's `RevokedKeys` names a file that does not exist or artoo's list holds a line sshd cannot read (sshd then refuses every key), when `authorized_keys` cannot be read as the guest user or is no regular file, or when artoo's list of revoked keys on the guest is not the one sshd reads | warning: a key the config does not list, by comment and fingerprint; a revoked key back in the file; a line sshd does not accept; no key at all; content in `~/.ssh/authorized_keys2`; the config's own key files not readable |
 | Ghostty terminfo | `infocmp -x xterm-ghostty` succeeds as the guest user **and** as root, from `/etc/terminfo`; `tput -T xterm-ghostty colors` prints 256 | |
 | tools | baseline tools present | |
 | Tailscale | installed, not enrolled. Tagged `tailnet` (§9.6): a tagged node, no accepted or advertised routes, no exit node, no Tailscale SSH (the tag on the edge or watchdog fails). Edge and watchdog: absent (§9.7, §9.9). Router: §9.8 | warning: a `tailnet` guest not enrolled yet |
@@ -2555,11 +2555,10 @@ destructive: the typed target is the VM's name, or `every-guest` with
   router and the watchdog included. Left out, each named with its reason
   (one guest: refused): stopped, the agent not answering, no static
   address, keys not readable, an sshd that takes `RevokedKeys` from a
-  file of its own, or one that does not accept this machine's login now,
+  file of its own, KEY the only one that logs in, or this machine's own
+  key (`guests.ssh_public_key`) not in the file or its login refused now,
   since the check afterwards would say nothing.
-- **Refused:** the key this machine logs in with
-  (`guests.ssh_public_key`); a key without which no working key is left
-  on a guest.
+- **Refused:** the key this machine logs in with.
 - **Plan:** per guest, whether the key is removed and revoked or, where
   `authorized_keys` does not hold it, only revoked. Notes: the
   `guests.extra_ssh_keys` file that still lists it, the guests whose
@@ -2568,13 +2567,16 @@ destructive: the typed target is the VM's name, or `every-guest` with
   open sessions stay open.
 - **Send,** one guest after another, one script as root through the agent:
   1. `/etc/ssh/artoo-revoked-keys` (root, 0644; one `TYPE KEY` a line)
-     written beside itself with the key added, and moved into place;
+     written beside itself with the key added, every line read by
+     `ssh-keygen -l`, and moved into place: one line sshd cannot read
+     makes it refuse every key;
   2. `/etc/ssh/sshd_config.d/10-artoo-revoked.conf` with `RevokedKeys`,
      only once that file exists: without it sshd refuses every key, and
-     `sshd -t` does not notice;
-  3. `sshd -G` names artoo's list and `sshd -t` passes, else a drop-in
-     written by this run is removed again and the run stops;
-  4. a running `ssh.service` reloaded;
+     `sshd -t` notices neither;
+  3. `sshd -G`, asked for the guest user, names artoo's list and
+     `sshd -t` passes;
+  4. a running `ssh.service` reloaded; when this or step 3 fails, a
+     drop-in written by this run is removed again and the run stops;
   5. as the guest user, the key's lines taken out of `authorized_keys`,
      the old file kept as `authorized_keys.bak-TIME`; never when no other
      line would be left.
@@ -2582,7 +2584,11 @@ destructive: the typed target is the VM's name, or `every-guest` with
   Then this machine logs in over a new connection (four tries, a second
   apart). The first guest that fails ends the run (exit 8), naming the
   guests not touched and, for a refused login, the two `qm guest exec`
-  commands that take the drop-in away; an unanswered agent is exit 7.
+  commands that take the drop-in away; an agent that does not answer
+  after the script was sent is exit 7. Only a failed step 5 does not end
+  it: sshd refuses the key there already and the file is the guest
+  user's, so the other guests follow and the run ends with exit 8, naming
+  the guest.
 - **Verify:** a fresh read of every guest: the key not in the file, on
   the list, the list in force.
 
@@ -2592,8 +2598,9 @@ Not covered: root's and other users' own `authorized_keys` (a revoked key
 listed there is refused all the same), the Proxmox host and the gateway.
 
 **Testing.** Offline: parsing (options, comments, a user file that imitates
-the read's own output), every refusal, the stop at a refused login, and
-both guest scripts run by `sh` against stand-ins for sshd and systemctl.
+the read's own output, keys cut short), every refusal, the stop at a
+refused login, a guest that does not hold the others back, and both guest
+scripts run by `sh` against stand-ins for sshd and systemctl.
 
 ## 10. UniFi
 

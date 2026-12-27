@@ -43,19 +43,46 @@ pub const Key = struct {
     }
 };
 
-/// Whether `blob` is base64 of a key whose own type is `kind`, which is
-/// what sshd asks of a line before it looks at the key.
+/// The key types OpenSSH reads, each with the fields after the type name
+/// in its blob (ed25519's one field is 32 bytes).
+const kinds = [_]struct { []const u8, usize }{
+    .{ "ssh-ed25519", 1 },
+    .{ "ssh-rsa", 2 },
+    .{ "ecdsa-sha2-nistp256", 2 },
+    .{ "ecdsa-sha2-nistp384", 2 },
+    .{ "ecdsa-sha2-nistp521", 2 },
+    .{ "sk-ssh-ed25519@openssh.com", 2 },
+    .{ "sk-ecdsa-sha2-nistp256@openssh.com", 3 },
+};
+
+/// Whether `blob` is base64 of a whole key of type `kind`. A line that only
+/// looks like a key must not pass: in the list of revoked keys it would make
+/// sshd refuse every key.
 fn valid(kind: []const u8, blob: []const u8) bool {
-    if (kind.len == 0 or kind.len > 64) return false;
+    const fields = for (kinds) |x| {
+        if (std.mem.eql(u8, kind, x[0])) break x[1];
+    } else return false;
+    var buf: [8192]u8 = undefined;
     const size = std.base64.standard.Decoder.calcSizeForSlice(blob) catch return false;
-    if (size <= 4 + kind.len) return false;
-    for (blob) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '+' and ch != '/' and ch != '=') return false;
-    var head: [72]u8 = undefined;
-    const part = blob[0..@min(blob.len, 96)];
-    const n = std.base64.standard.Decoder.calcSizeForSlice(part) catch return false;
-    std.base64.standard.Decoder.decode(head[0..n], part) catch return false;
-    if (std.mem.readInt(u32, head[0..4], .big) != kind.len) return false;
-    return n >= 4 + kind.len and std.mem.eql(u8, head[4..][0..kind.len], kind);
+    if (size > buf.len) return false;
+    std.base64.standard.Decoder.decode(buf[0..size], blob) catch return false;
+    var rest: []const u8 = buf[0..size];
+    var n: usize = 0;
+    while (rest.len > 0) : (n += 1) {
+        if (rest.len < 4) return false;
+        const len = std.mem.readInt(u32, rest[0..4], .big);
+        if (len == 0 or len > rest.len - 4) return false;
+        const field = rest[4..][0..len];
+        if (n == 0 and !std.mem.eql(u8, field, kind)) return false;
+        if (n == 1 and std.mem.endsWith(u8, fieldKind(kind), "ed25519") and len != 32) return false;
+        rest = rest[4 + len ..];
+    }
+    return n == fields + 1;
+}
+
+/// `kind` without `@openssh.com`.
+fn fieldKind(kind: []const u8) []const u8 {
+    return kind[0 .. std.mem.findScalar(u8, kind, '@') orelse kind.len];
 }
 
 fn keyAt(text: []const u8, options: bool) ?Key {
@@ -144,14 +171,16 @@ pub const State = struct {
 
 /// Run as root with the guest user's name as `$1`. The user's own file
 /// comes last and is read as the user: its content can neither pass for
-/// one of the lines above it nor make root read another file.
+/// one of the lines above it nor make root read another file, and a file
+/// that never ends does not hold the read up. sshd is asked for the guest
+/// user, so a `Match` block about that user counts.
 pub const read_script =
     \\u=$1
     \\list=
 ++ revoked_path ++ "\n" ++
     \\h=$(getent passwd "$u" | cut -d: -f6)
     \\[ -d "$h" ] || { echo 'no home for the guest user' >&2; exit 1; }
-    \\c=$(sshd -G 2>/dev/null) || { echo 'sshd -G failed' >&2; exit 1; }
+    \\c=$(sshd -G -C "user=$u,host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport=22" 2>/dev/null) || { echo 'sshd -G failed' >&2; exit 1; }
     \\p=$(printf '%s\n' "$c" | sed -n 's/^[Rr]evoked[Kk]eys //p' | head -n 1)
     \\printf 'sshd %s\n' "${p:-none}"
     \\if [ -f "$p" ]; then echo 'file yes'; else echo 'file no'; fi
@@ -161,7 +190,7 @@ pub const read_script =
     \\if [ -f "$list" ]; then cat "$list" || exit 1; fi
     \\echo
     \\echo '==keys=='
-    \\runuser -u "$u" -- sh -c 'if [ -e "$1" ]; then cat "$1"; fi' sh "$h/.ssh/authorized_keys"
+    \\runuser -u "$u" -- sh -c '[ -e "$1" ] || exit 0; [ -f "$1" ] || { echo "authorized_keys is not a regular file" >&2; exit 1; }; timeout 5 head -c 262144 "$1"' sh "$h/.ssh/authorized_keys"
     \\
 ;
 
@@ -226,6 +255,12 @@ test "parseLine: options, comments and what sshd would not accept" {
         // A type that is not the key's own.
         "ssh-rsa " ++ samples.one["ssh-ed25519 ".len..],
         "command=\"unclosed " ++ samples.one,
+        // Cut short, with bytes after the key, broken base64 far in, and a
+        // type sshd no longer reads.
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEC phone",
+        samples.one ++ "AAAA",
+        "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAAZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=AAA",
+        "ssh-dss AAAAB3NzaC1kc3MAAAABAQAAAAEBAAAAAQEAAAABAQ==",
         "not a key at all",
     }) |line| try testing.expect(parseLine(line) == null);
     // ssh-keygen -lf of the same line.
