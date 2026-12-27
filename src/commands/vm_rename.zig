@@ -35,6 +35,9 @@ const tsapi = @import("../tailscale/client.zig");
 const tn = @import("../tailscale/tailnet.zig");
 const k = @import("node.zig");
 const rex_hosts = @import("../rex/hosts.zig");
+const keys = @import("../guest/keys.zig");
+const vm_keys = @import("vm_keys.zig");
+const vm_new = @import("vm_new.zig");
 
 const Context = app.Context;
 const Value = std.json.Value;
@@ -54,6 +57,12 @@ const guest_script =
     \\if systemctl is-active --quiet alloy; then systemctl restart alloy; fi
     \\
 ;
+
+const observe_keys = "\n---keys---\n";
+
+/// Hostname and `/etc/hosts`, then the SSH keys (`keys.read_script`), whose
+/// failure is not the read's.
+const observe_script = "hostname; echo ---; cat /etc/hosts; printf '\\n---keys---\\n'; (\n" ++ keys.read_script ++ ") 2>/dev/null || true\n";
 
 /// How often (every 5 s, so up to 2 min) the watchdog is asked for NEW's
 /// samples before OLD's series may be deleted.
@@ -113,6 +122,12 @@ const Observed = struct {
     old_series: usize,
     /// The watchdog's probes still name OLD as a service's upstream.
     probes_old: bool,
+    /// Proxmox's cloud-init copy of the SSH keys.
+    copy: keys.Parsed,
+    /// What that copy becomes with the name: the keys the guest trusts.
+    /// Null when it holds them already, or `keys_note` says why not.
+    keys_want: ?[]const keys.Key,
+    keys_note: ?[]const u8,
 };
 
 /// Which steps still have work.
@@ -179,6 +194,38 @@ fn sameRules(x: []const edge.Rule, y: []const edge.Rule) bool {
     return true;
 }
 
+/// The keys cloud-init is to install when it starts over under NEW: those
+/// in the guest's own file that are not revoked. A key with options is left
+/// to that file, since cloud-init would write it back without them.
+fn trustedKeys(a: std.mem.Allocator, s: keys.State) ![]const keys.Key {
+    var out: std.ArrayList(keys.Key) = .empty;
+    outer: for (s.keys.keys) |x| {
+        if (x.options or s.isRevoked(x)) continue;
+        for (out.items) |y| if (y.same(x)) continue :outer;
+        try out.append(a, x);
+    }
+    return out.items;
+}
+
+fn sameKeys(have: keys.Parsed, want: []const keys.Key) bool {
+    const p: keys.Parsed = .{ .keys = want };
+    for (have.keys) |x| if (!p.has(x)) return false;
+    for (want) |x| if (!have.has(x)) return false;
+    return have.bad == 0;
+}
+
+/// One line a key for `sshkeys`; a comment outside plain ASCII is dropped.
+fn keyLines(a: std.mem.Allocator, list: []const keys.Key) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (list, 0..) |x, i| {
+        const plain = for (x.comment) |ch| {
+            if (ch < 0x20 or ch > 0x7e) break false;
+        } else x.comment.len > 0;
+        try out.print(a, "{s}{s} {s}{s}{s}", .{ if (i > 0) "\n" else "", x.kind, x.blob, if (plain) " " else "", if (plain) x.comment else "" });
+    }
+    return out.items;
+}
+
 const RenameOp = struct {
     c: *pve.Client,
     u: *unifi.Client,
@@ -239,11 +286,28 @@ const RenameOp = struct {
         const address = life.staticAddress(vcfg);
 
         // Guest.
-        const g = try agent.sh(op.c, v.vmid, "hostname; echo ---; cat /etc/hosts", 60_000);
+        const g = try agent.exec(op.c, v.vmid, &.{ "sh", "-c", observe_script, "sh", cfg.guests.user }, null, 60_000);
         if (!g.ok()) return ctx.fail(error.Protocol, "reading the hostname of {s} failed: {s}", .{ v.name, try k.clean(ctx, edge.firstLine(g.err)) });
         const sep = std.mem.find(u8, g.out, "\n---\n") orelse return ctx.fail(error.Protocol, "unexpected hostname answer from {s}", .{v.name});
         const hostname = std.mem.trim(u8, g.out[0..sep], " \r\n");
-        const hosts_old = hostsNames(g.out[sep + 5 ..], op.old);
+        const rest = g.out[sep + 5 ..];
+        const keys_at = std.mem.find(u8, rest, observe_keys);
+        const hosts_old = hostsNames(rest[0 .. keys_at orelse rest.len], op.old);
+
+        // Proxmox's copy of the SSH keys, written with the name only: the
+        // new name alone makes cloud-init install that copy again.
+        const copy = try vm_keys.proxmoxKeys(ctx, vcfg);
+        var keys_want: ?[]const keys.Key = null;
+        var keys_note: ?[]const u8 = null;
+        if (!continuation) {
+            const state = if (keys_at) |at| try keys.parseState(a, rest[at + observe_keys.len ..]) else null;
+            if (state) |s| {
+                const want = try trustedKeys(a, s);
+                if (want.len == 0) {
+                    keys_note = "the guest user's own file has no plain key";
+                } else if (!sameKeys(copy, want)) keys_want = want;
+            } else keys_note = "the guest's keys could not be read";
+        }
 
         // UniFi: the record by MAC; NEW on another client refuses.
         const records = try classic.records(op.u);
@@ -426,6 +490,9 @@ const RenameOp = struct {
             .label = label,
             .old_series = old_series,
             .probes_old = probes_old,
+            .copy = copy,
+            .keys_want = keys_want,
+            .keys_note = keys_note,
         };
     }
 
@@ -474,9 +541,9 @@ const RenameOp = struct {
         op.p = op.pending(op.o);
         op.rex = try rex_hosts.recordedHost(ctx, op.old);
         const o = op.o;
-        op.fp = try std.fmt.allocPrint(ctx.arena, "{s}|{s}|{s}|{}|{}|{}|{}|{d}|{d}|{d}", .{
-            o.vm.name,    o.digest,        o.hostname,   o.hosts_old, o.record != null, o.dns_old != null, o.secret_old,
-            o.routes.len, o.fence_entries, o.old_series,
+        op.fp = try std.fmt.allocPrint(ctx.arena, "{s}|{s}|{s}|{}|{}|{}|{}|{d}|{d}|{d}|{s}", .{
+            o.vm.name,    o.digest,        o.hostname,   o.hosts_old,                                             o.record != null, o.dns_old != null, o.secret_old,
+            o.routes.len, o.fence_entries, o.old_series, if (o.keys_want) |w| try keyLines(ctx.arena, w) else "",
         });
     }
 
@@ -494,6 +561,7 @@ const RenameOp = struct {
             }
         }.f;
         try ch.append(a, .{ .field = "Proxmox", .from = if (p.proxmox) try std.fmt.allocPrint(a, "name {s}", .{o.vm.name}) else try same(a, "name"), .to = try std.fmt.allocPrint(a, "name {s} ({d}, digest-guarded)", .{ op.new, o.vm.vmid }) });
+        if (o.keys_want) |w| try ch.append(a, .{ .field = "Proxmox", .from = try std.fmt.allocPrint(a, "SSH keys for cloud-init: {s}", .{try keyNames(ctx, o.copy.keys)}), .to = try std.fmt.allocPrint(a, "the guest's own: {s}", .{try keyNames(ctx, w)}) });
         const cfg = try ctx.config();
         const new_fqdn = try dns.fqdn(a, op.new, cfg.guests.domain);
         try ch.append(a, if (o.dns_old) |r| .{ .field = "DNS", .from = try std.fmt.allocPrint(a, "{s} {s} {s}", .{ try k.clean(ctx, r.domain), arrow, r.ipv4 }), .to = try std.fmt.allocPrint(a, "{s} {s} {s} (added first; {s} removed last)", .{ new_fqdn, arrow, r.ipv4, try k.clean(ctx, r.domain) }) } else if (o.dns_new != null) .{ .field = "DNS", .from = try same(a, new_fqdn), .to = new_fqdn } else .{ .field = "DNS", .from = none, .to = "nothing to change" });
@@ -512,6 +580,7 @@ const RenameOp = struct {
         var notes: std.ArrayList([]const u8) = .empty;
         if (!p.proxmox) try notes.append(a, try std.fmt.allocPrint(a, "{s} is already {s} on Proxmox: this run continues a rename that stopped.", .{ op.old, op.new }));
         if (o.dns_note) |n| try notes.append(a, n);
+        if (o.keys_note) |n| try notes.append(a, try std.fmt.allocPrint(a, "Proxmox's copy of the SSH keys stays as it is ({s}); cloud-init adds its keys to the guest again at the next boot.", .{n}));
         if (p.watch) if (o.watch_vm) |w| {
             if (!o.watch_ready) {
                 try notes.append(a, try std.fmt.allocPrint(a, "The watchdog {s} is {s}: its step stays pending and the run ends with exit 8; start {s}, then run 'artoo vm rename {s} {s}' again.", .{ w.name, if (w.running()) "not answering (guest agent)" else w.status, w.name, op.old, op.new }));
@@ -724,11 +793,12 @@ const RenameOp = struct {
 
         if (s_pve) |i| {
             l.set(i, .unknown, "");
-            _ = try op.c.send(.PUT, try op.c.nodePath("/qemu/{d}/config", .{vmid}), &.{
-                .{ .name = "name", .value = op.new },
-                .{ .name = "digest", .value = o.digest },
-            });
-            l.set(i, .done, op.new);
+            var params: std.ArrayList(pve.Param) = .empty;
+            try params.append(a, .{ .name = "name", .value = op.new });
+            if (o.keys_want) |w| try params.append(a, .{ .name = "sshkeys", .value = try vm_new.encodeKeys(a, try keyLines(a, w)) });
+            try params.append(a, .{ .name = "digest", .value = o.digest });
+            _ = try op.c.send(.PUT, try op.c.nodePath("/qemu/{d}/config", .{vmid}), params.items);
+            l.set(i, .done, if (o.keys_want != null) try std.fmt.allocPrint(a, "{s}, SSH keys", .{op.new}) else op.new);
         }
         const new_fqdn = try dns.fqdn(a, op.new, cfg.guests.domain);
         if (s_dns_add) |i| {
@@ -938,6 +1008,7 @@ const RenameOp = struct {
         // The places that must now carry NEW.
         if (!std.mem.eql(u8, o.vm.name, op.new) or !std.mem.eql(u8, o.hostname, op.new)) return false;
         if (o.record) |r| if (!std.mem.eql(u8, r.name, op.new)) return false;
+        if (op.o.keys_want) |w| if (!sameKeys(o.copy, w)) return false;
         if (op.o.dns_old != null and o.dns_new == null) return false;
         if ((op.o.secret_old or op.o.secret_new) and !o.secret_new) return false;
         if (op.o.key_old != null and o.key_new == null) return false;
@@ -954,6 +1025,15 @@ const RenameOp = struct {
         return std.fmt.allocPrint(op.c.ctx.arena, "{s} is now {s} everywhere artoo keeps it; check it with 'artoo vm verify {s}'", .{ op.old, op.new, op.new }) catch "renamed";
     }
 };
+
+/// The keys by comment, or fingerprint without one.
+fn keyNames(ctx: *Context, list: []const keys.Key) ![]const u8 {
+    const a = ctx.arena;
+    if (list.len == 0) return "none";
+    var out: std.ArrayList([]const u8) = .empty;
+    for (list) |x| try out.append(a, if (x.comment.len > 0) x.comment[0..@min(x.comment.len, 40)] else try x.fingerprint(a));
+    return k.clean(ctx, try std.mem.join(a, ", ", out.items));
+}
 
 /// `guests.fence_allow_out` written back to the config file (and to this
 /// invocation's view of it, which the fences are derived from).
@@ -1131,6 +1211,58 @@ test "vm rename: every place moves to NEW, one ledger step each, verified by a f
     const kh = try g.tmp.dir.readFileAlloc(testing.io, ".artoo/known_hosts", a, .limited(1 << 16));
     try testing.expectEqualStrings("dagobah " ++ test_key ++ "\nhoth " ++ test_key ++ "\n", kh);
     try testing.expect(std.mem.find(u8, out, "naboo-password") == null);
+}
+
+test "vm rename: Proxmox's copy of the SSH keys becomes what the guest trusts" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = keys.samples;
+    const blobs = .{ .one = s.one["ssh-ed25519 ".len..], .two = s.two["ssh-ed25519 ".len..], .three = s.three["ssh-ed25519 ".len..] };
+    const none = "{\"meta\":{\"rc\":\"ok\"},\"data\":[]}";
+    const no_dns = "{\"offset\":0,\"limit\":200,\"count\":0,\"totalCount\":0,\"data\":[]}";
+    const cfg = "{\"data\":{\"name\":\"naboo\",\"net0\":\"virtio=BC:24:11:00:00:01,bridge=vmbr0\",\"tags\":\"artoo\",\"digest\":\"d1\",\"sshkeys\":\"";
+    const old_copy = "ssh-ed25519%20" ++ blobs.one ++ "%20me%40mac%0Assh-ed25519%20" ++ blobs.three ++ "%20old\"}}";
+    const new_copy = "ssh-ed25519%20" ++ blobs.one ++ "%20me%40mac\"}}";
+    // The guest: one plain key, one with options, and the old one revoked
+    // but written back by cloud-init.
+    const held = "\n---keys---\nsshd " ++ keys.revoked_path ++ "\nfile yes\nlist yes\nsecond no\n==revoked==\n" ++ s.three ++ "\n\n==keys==\n" ++
+        s.one ++ " me@mac\nfrom=\"10.0.0.0/8\" " ++ s.two ++ " backup\n" ++ s.three ++ " old\n";
+    var routes: std.ArrayList(R) = .empty;
+    for ([_]struct { list: []const u8, host: []const u8, copy: []const u8 }{
+        .{ .list = list_old, .host = "naboo", .copy = old_copy },
+        .{ .list = list_new, .host = "hoth", .copy = new_copy },
+    }) |pass| {
+        if (pass.list.ptr == list_new.ptr) try routes.appendSlice(a, &.{
+            rt("PUT /api2/json/nodes/pve/qemu/201/config", "{\"data\":null}"),
+            rt("agent/exec HTTP", "{\"data\":{\"pid\":43}}"),
+            rt("exec-status", try agentOut(a, 0, "")),
+        }) else try routes.append(a, rt("GET /v1/sites?", sites));
+        try routes.appendSlice(a, &.{
+            rt("GET /api2/json/nodes/pve/qemu HTTP", pass.list),
+            rt("agent/ping", "{\"data\":{\"result\":{}}}"),
+            rt("GET /api2/json/nodes/pve/qemu/201/config", try std.mem.concat(a, u8, &.{ cfg, pass.copy })),
+            rt("agent/exec HTTP", "{\"data\":{\"pid\":42}}"),
+            rt("exec-status", try agentOut(a, 0, try std.fmt.allocPrint(a, "{s}\n---\n127.0.0.1 localhost\n{s}", .{ pass.host, held }))),
+            rt("rest/user HTTP", none),
+            rt("GET /v1/sites/S1/dns/policies", no_dns),
+            rt("GET /api2/json/nodes/pve/qemu HTTP", pass.list),
+        });
+    }
+    var g: testkit.Gateway = undefined;
+    try g.initRoutes(routes.items);
+    defer g.deinit();
+    const code = g.h.run(&root, "vm rename naboo hoth -y --confirm naboo");
+    if (code != .ok) std.debug.print("--- out:\n{s}\n--- err:\n{s}\n", .{ g.h.stdout(), g.h.stderr() });
+    try testing.expectEqual(Exit.ok, code);
+    try testing.expectEqual(@as(usize, 0), g.srv.unused());
+    try testing.expect(std.mem.find(u8, g.h.stdout(), "SSH keys for cloud-init: me@mac, old → the guest's own: me@mac\n") != null);
+    var sent = false;
+    for (g.srv.received) |req| if (req) |q| if (std.mem.startsWith(u8, q, "PUT /api2/json/nodes/pve/qemu/201/config")) {
+        sent = true;
+        try testing.expect(std.mem.endsWith(u8, q, "name=hoth&sshkeys=ssh-ed25519%2520" ++ blobs.one ++ "%2520me%2540mac&digest=d1"));
+    };
+    try testing.expect(sent);
 }
 
 test "vm rename: refusals before any write — edge, watch, foreign, stopped, taken NEW, protected NEW" {

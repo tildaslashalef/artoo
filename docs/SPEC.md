@@ -2364,7 +2364,7 @@ under either name, so a stopped run continues.
 
   | Step | Change |
   | --- | --- |
-  | Proxmox | `name` (digest-guarded, as `vm set`) |
+  | Proxmox | `name` (digest-guarded, as `vm set`) and, where it differs, `sshkeys`: the keys in the guest user's own file, since the new name makes cloud-init install that copy at the next boot. Left out: revoked keys (§9.20) and keys with options, which cloud-init would write back without them. When the guest's keys cannot be read, or none is plain, the copy stays and a note says so; a continued rename does not touch it |
   | DNS (add) | NEW's machine-name A record at the guest's address, before anything points at NEW |
   | Services | each `svc` with upstream OLD moved to `NEW:PORT` as `svc set` does, fence steps included (§9.6, §9.11) |
   | SSH | the pinned key's `HostKeyAlias`, then `~/.artoo/ssh_config`: NEW's block written as `vm ssh-config` writes it (static address, else the agent's IPv4), then OLD's removed — never OLD's alone (§9.10) |
@@ -2539,7 +2539,8 @@ compares it with the config (§9.4). Deleting a line is not enough to
 retire a key: Proxmox keeps its own copy (`sshkeys`), and when
 cloud-init starts over as a new instance (a changed name, user or network
 setting) it adds every key of that copy the file lacks, and removes
-none. So a removed key is also revoked in the guest's sshd.
+none. So a removed key is also revoked in the guest's sshd, and `vm
+rename` brings Proxmox's copy up to date (§9.18).
 
 **`vm keys rm KEY VM|--all`**, on the mutation pipeline (§8.2),
 destructive: the typed target is the VM's name, or `every-guest` with
