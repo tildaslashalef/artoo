@@ -878,8 +878,9 @@ pub const scripts = struct {
     fn account(a: std.mem.Allocator, user: []const u8) ![]const u8 {
         return std.fmt.allocPrint(a, "getent passwd {s} | cut -d: -f6,7; stat -c %U /home/{s}", .{ user, user });
     }
+    /// The user's groups on stdout; the exit code is `sudo -n`'s.
     fn sudo(a: std.mem.Allocator, user: []const u8) ![]const u8 {
-        return std.fmt.allocPrint(a, "runuser -u {s} -- sudo -n true", .{user});
+        return std.fmt.allocPrint(a, "id -nG {s}; runuser -u {s} -- sudo -n true", .{ user, user });
     }
     // `-G` (OpenSSH 10) needs neither host keys nor /run/sshd, which a
     // socket-activated sshd creates only on the first connection.
@@ -1270,7 +1271,19 @@ fn judgePayload(ctx: *Context, r: agent.Result, _: []const u8, _: []const u8) !C
     return .{ .name = "", .status = if (ok) .ok else .failed, .detail = if (ok) try std.fmt.allocPrint(ctx.arena, "{d} files owned by {s}", .{ n, user }) else bad.items };
 }
 
+/// Groups whose members are root without a password: they start a container
+/// or write a disk that holds the guest's own root file system.
+const root_groups = [_][]const u8{ "lxd", "incus-admin", "docker", "disk" };
+
+/// The first of `root_groups` in `id -nG`'s output, or null.
+fn rootGroup(groups: []const u8) ?[]const u8 {
+    var it = std.mem.tokenizeAny(u8, groups, " \r\n");
+    while (it.next()) |g| for (root_groups) |x| if (std.mem.eql(u8, g, x)) return x;
+    return null;
+}
+
 fn judgeSudo(ctx: *Context, r: agent.Result, _: []const u8, _: []const u8) !Check {
+    if (asksPassword(r)) if (rootGroup(r.out)) |g| return .{ .name = "", .status = .failed, .detail = try std.fmt.allocPrint(ctx.arena, "asks for a password, but the group {s} gives root without one; on the guest: 'sudo deluser {s} {s}'", .{ g, (try ctx.config()).guests.user, g }) };
     if (asksPassword(r)) return .{ .name = "", .status = .ok, .detail = "asks for a password" };
     return .{ .name = "", .status = .failed, .detail = if (r.ok()) "works without a password; a sandboxed guest may declare it with the tag " ++ sudo_tag else try k.clean(ctx, firstLine(r.err)) };
 }
@@ -1303,6 +1316,7 @@ fn declaredSudo(ctx: *Context, c: *pve.Client, vmid: u32, user: []const u8, r: a
 }
 
 fn judgeDeclaredSudo(ctx: *Context, r: agent.Result, fence: permissions.Fence, keys: []const []const u8) !Check {
+    if (asksPassword(r) and rootGroup(r.out) != null) return judgeSudo(ctx, r, "", "");
     if (asksPassword(r)) return .{ .name = "", .status = .warning, .detail = "tagged " ++ sudo_tag ++ ", but asks for a password: no rule on the guest grants it" };
     if (!r.ok()) return .{ .name = "", .status = .failed, .detail = try k.clean(ctx, firstLine(r.err)) };
     if (permissions.kindOf(fence, keys) == .sandboxed) return .{ .name = "", .status = .ok, .detail = "no password, as tagged " ++ sudo_tag ++ " (sandboxed)" };
@@ -1899,6 +1913,26 @@ test "judges" {
     try testing.expectEqual(ui.style.Status.failed, (try judgePayload(&ctx, .{ .code = 0, .out = "root /home/artoo/.vimrc\n", .err = "" }, "", "")).status);
 }
 
+test "sudo: a group that gives root without a password fails, tagged or not" {
+    var h = try @import("../testkit.zig").Harness.init();
+    defer h.deinit();
+    var ctx: Context = .{ .arena = h.arena.allocator(), .gpa = testing.allocator, .io = testing.io, .out = &h.out.writer, .err = &h.err.writer, .env = &h.env };
+    ctx.loaded = .{ .ok = .{ .path = "", .exists = false, .config = .{}, .tree = .empty } };
+    const asks = "sudo: interactive authentication is required\n";
+    const lxd: agent.Result = .{ .code = 1, .out = "artoo adm cdrom sudo dip lxd\n", .err = asks };
+    const why = "asks for a password, but the group lxd gives root without one; on the guest: 'sudo deluser artoo lxd'";
+    for ([_]Check{ try judgeSudo(&ctx, lxd, "", ""), try judgeDeclaredSudo(&ctx, lxd, .holds, &.{}) }) |ch| {
+        try testing.expectEqual(ui.style.Status.failed, ch.status);
+        try testing.expectEqualStrings(why, ch.detail);
+    }
+    // A group is matched whole.
+    const plain = try judgeSudo(&ctx, .{ .code = 1, .out = "artoo adm lxdusers sudo\n", .err = asks }, "", "");
+    try testing.expectEqual(ui.style.Status.ok, plain.status);
+    // Declared and sandboxed: root is already meant to need no password.
+    const declared = try judgeDeclaredSudo(&ctx, .{ .code = 0, .out = "artoo sudo lxd\n", .err = "" }, .holds, &.{});
+    try testing.expectEqual(ui.style.Status.ok, declared.status);
+}
+
 test "sudo on a guest tagged sudo-agent: ok only when sandboxed" {
     var h = try @import("../testkit.zig").Harness.init();
     defer h.deinit();
@@ -2008,7 +2042,7 @@ test "vm new: address from the pool, clone, cloud-init config, waits, pinned hos
         r(pid),                                                                                                                    r(try execStatus(a, 0, "test-01\ntest-01.lab.example.com\n", "")),
         r(pid),                                                                                                                    r(try execStatus(a, 0, "/home/artoo:/usr/bin/fish\nartoo\n", "")),
         r(pid),                                                                                                                    r(try execStatus(a, 0, payload_out.items, "")),
-        r(pid),                                                                                                                    r(try execStatus(a, 1, "", "sudo: a password is required\n")),
+        r(pid),                                                                                                                    r(try execStatus(a, 1, "artoo adm cdrom sudo dip\n", "sudo: a password is required\n")),
         r(pid),                                                                                                                    r(try execStatus(a, 0, "permitrootlogin no\npasswordauthentication no\nkexalgorithms mlkem768x25519-sha256,sntrup761x25519-sha512\n", "")),
         r(pid),                                                                                                                    r(try execStatus(a, 0, "256\n", "")),
         r(pid),                                                                                                                    r(try execStatus(a, 0, "", "")),

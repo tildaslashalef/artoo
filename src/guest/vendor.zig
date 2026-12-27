@@ -201,9 +201,13 @@ pub fn render(arena: Allocator, codename: []const u8, user: []const u8) !Snippet
 
     // After packages and deferred files. write_files creates missing parent
     // directories as root, hence the ownership repair.
+    // cloud-init's default user is in `lxd`, whose members can have the
+    // image's lxd-installer.socket install LXD and mount the guest's disk in
+    // a privileged container: root without the password sudo asks for.
     const h = try home(arena, user);
     try w.print(
         \\runcmd:
+        \\  - [sh, -c, "deluser {[u]s} lxd || true"]
         \\  - [chsh, -s, /usr/bin/fish, {[u]s}]
         \\  - [install, -d, -o, {[u]s}, -g, {[u]s}, {[h]s}/.local, {[h]s}/.local/bin, {[h]s}/.local/share, {[h]s}/.local/share/fish]
         \\  - [ln, -sfn, /usr/bin/fdfind, {[h]s}/.local/bin/fd]
@@ -296,6 +300,7 @@ test "render: deterministic, content-addressed, secret- and identity-free" {
         "  - path: /etc/systemd/system/alloy.service.d/10-artoo.conf\n",
         "  - path: /etc/sudoers.d/99-artoo-sudo-password\n    owner: \"root:root\"\n    permissions: \"0440\"\n",
         "  - path: /home/ops/.vimrc\n    owner: \"ops:ops\"\n    permissions: \"0644\"\n    encoding: b64\n    content: ",
+        "  - [sh, -c, \"deluser ops lxd || true\"]\n",
         "  - [chsh, -s, /usr/bin/fish, ops]\n",
         "  - [cloud-init-per, instance, artoo-netplan, netplan, apply]\n",
         "  - path: /etc/dracut.conf.d/90-artoo-no-initrd-network.conf\n",

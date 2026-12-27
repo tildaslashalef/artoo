@@ -676,7 +676,13 @@ where that is defined (§9.3).
   (`guest/<name>`), and sent to Proxmox only as a SHA-512 crypt hash in
   the native `cipassword` field (PVE 9.2 keeps a pre-hashed value
   unchanged and masks it on every read, `PVE/API2/Qemu.pm`). The
-  plaintext never leaves the workstation.
+  plaintext never leaves the workstation. The guest user is taken out of
+  the group `lxd`, where cloud-init puts it: through the image's
+  `lxd-installer.socket` its members can install LXD and mount the
+  guest's disk in a privileged container, root without a password. Guests
+  made before this line keep the group until `sudo deluser USER lxd` on
+  the guest; a session or service already running keeps it until it
+  starts again.
 - **sudo without a password, declared: the tag `sudo-agent`.** A coding
   agent cannot type a password. A guest whose user needs none on purpose
   carries the Proxmox tag `sudo-agent` (`vm set VM tags=…`, keeping its
@@ -918,7 +924,7 @@ the last column says otherwise. Any failure → exit 8.
 | cloud-init | done, not degraded | |
 | hostname | hostname and FQDN are the VM's | |
 | user account | the guest user's shell is fish; its home and the payload files are owned by it | |
-| sudo | `sudo -n` refused for the guest user. Tagged `sudo-agent` (§9.1): `sudo -n` works and the guest is `sandboxed` (§18.6), judged by this run's fence check and the private keys in the guest user's `~/.ssh`; on any other guest it fails, saying why (not fenced, the fence does not hold, the keys it holds) | warning: tagged `sudo-agent`, but sudo asks for a password |
+| sudo | `sudo -n` refused for the guest user, who is in no group that gives root without a password (`lxd`, `incus-admin`, `docker`, `disk`; the detail names it). Tagged `sudo-agent` (§9.1): `sudo -n` works and the guest is `sandboxed` (§18.6), judged by this run's fence check and the private keys in the guest user's `~/.ssh`; on any other guest it fails, saying why (not fenced, the fence does not hold, the keys it holds) | warning: tagged `sudo-agent`, but sudo asks for a password |
 | sshd | `sshd -G` shows no root and no password login, and only ML-KEM or sntrup key exchange | warning: a key exchange that also accepts a classical method (a guest made before §9.1 limited it; the detail names the methods), or none read |
 | Ghostty terminfo | `infocmp -x xterm-ghostty` succeeds as the guest user **and** as root, from `/etc/terminfo`; `tput -T xterm-ghostty colors` prints 256 | |
 | tools | baseline tools present | |
