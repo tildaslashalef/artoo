@@ -677,6 +677,15 @@ where that is defined (§9.3).
   the native `cipassword` field (PVE 9.2 keeps a pre-hashed value
   unchanged and masks it on every read, `PVE/API2/Qemu.pm`). The
   plaintext never leaves the workstation.
+- **sudo without a password, declared: the tag `sudo-agent`.** A coding
+  agent cannot type a password. A guest whose user needs none on purpose
+  carries the Proxmox tag `sudo-agent` (`vm set VM tags=…`, keeping its
+  other tags), and `vm verify` (§9.4) then expects it, but only on a
+  `sandboxed` guest (§18.6): the fence is enforced on Proxmox, so root
+  inside the guest cannot widen it. The tag is a declaration: artoo
+  writes no sudo rule. What runs on the guest installs its own in
+  `/etc/sudoers.d/`, under a name that sorts after
+  `99-artoo-sudo-password`.
 - **Shell and tools:** the embedded payload in `src/guest/payload/` (fish
   as default shell with helper functions, tmux, Vim, starship) and the
   package list in its README; `qemu-guest-agent`; Tailscale installed but
@@ -909,7 +918,8 @@ the last column says otherwise. Any failure → exit 8.
 | cloud-init | done, not degraded | |
 | hostname | hostname and FQDN are the VM's | |
 | user account | the guest user's shell is fish; its home and the payload files are owned by it | |
-| sudo, sshd | `sudo -n` refused for the guest user; `sshd -G` shows no root and no password login, and only ML-KEM or sntrup key exchange | warning: a key exchange that also accepts a classical method (a guest made before §9.1 limited it; the detail names the methods), or none read |
+| sudo | `sudo -n` refused for the guest user. Tagged `sudo-agent` (§9.1): `sudo -n` works and the guest is `sandboxed` (§18.6), judged by this run's fence check and the private keys in the guest user's `~/.ssh`; on any other guest it fails, saying why (not fenced, the fence does not hold, the keys it holds) | warning: tagged `sudo-agent`, but sudo asks for a password |
+| sshd | `sshd -G` shows no root and no password login, and only ML-KEM or sntrup key exchange | warning: a key exchange that also accepts a classical method (a guest made before §9.1 limited it; the detail names the methods), or none read |
 | Ghostty terminfo | `infocmp -x xterm-ghostty` succeeds as the guest user **and** as root, from `/etc/terminfo`; `tput -T xterm-ghostty colors` prints 256 | |
 | tools | baseline tools present | |
 | Tailscale | installed, not enrolled. Tagged `tailnet` (§9.6): a tagged node, no accepted or advertised routes, no exit node, no Tailscale SSH (the tag on the edge or watchdog fails). Edge and watchdog: absent (§9.7, §9.9). Router: §9.8 | warning: a `tailnet` guest not enrolled yet |
@@ -3661,7 +3671,9 @@ may do changes (from → kind: to); a permission file written without
 changing it (the fish file on a guest that never had one) is a `file`
 row naming the kind and the state it keeps. `rex status` and `vm verify` warn when an agent may run
 unrestricted (`bypassPermissions` in Claude's settings, or the fish
-file's flag) on a guest that is not `sandboxed`.
+file's flag) on a guest that is not `sandboxed`. `vm verify` also takes
+the kind for sudo without a password: only a `sandboxed` guest may have
+it, declared with the tag `sudo-agent` (§9.1).
 
 ### 18.7 `rex status [VM…]`
 

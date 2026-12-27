@@ -219,6 +219,12 @@ artoo vm cp -n naboo:notes.txt .         # target and scp command only
 - Guests tagged `ssh-jump` (the edge, the watchdog) accept SSH only from
   Proxmox; `vm ssh` jumps by itself, by hand it is `ssh -J
   root@192.168.1.10 <user>@bespin.lab.example.com`.
+- A guest whose agent needs root without typing a password gets the tag
+  `sudo-agent` (`artoo vm set naboo tags=artoo,fenced,sudo-agent`;
+  `tags=` replaces them all, so repeat the ones it has). `vm verify`
+  then accepts passwordless sudo while the guest is fenced and its user
+  holds no private SSH key, and fails it otherwise. The tag grants
+  nothing: the sudo rule comes from what runs on the guest (SPEC §9.1).
 - `vm ssh-config` needs `Include ~/.artoo/ssh_config` once in
   `~/.ssh/config`, above the first `Host` line. The operator adds it;
   artoo never edits that file.

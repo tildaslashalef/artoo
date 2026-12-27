@@ -678,6 +678,12 @@ pub fn fenceOf(ctx: *Context, c: *pve.Client, v: vms.Vm) !permissions.Fence {
             return .{ .broken = try k.clean(ctx, ctx.diag orelse @errorName(err)) };
         },
     };
+    return fenceFrom(v, ck);
+}
+
+/// `fenceOf` from a fence check already made.
+pub fn fenceFrom(v: vms.Vm, ck: @import("../commands/vm_new.zig").Check) permissions.Fence {
+    if (!template.taggedWith(v.tags, @import("../commands/vm_fence.zig").tag)) return .none;
     return if (ck.status == .ok) .holds else .{ .broken = ck.detail };
 }
 

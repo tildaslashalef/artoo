@@ -40,6 +40,7 @@ const life = @import("vm_life.zig");
 const watch = @import("watch.zig");
 const rex_setup = @import("../rex/setup.zig");
 const rex_guest = @import("../rex/guest.zig");
+const permissions = @import("../rex/permissions.zig");
 const k = @import("node.zig");
 
 const Context = app.Context;
@@ -865,6 +866,11 @@ pub fn failures(checks: []const Check) usize {
     return n;
 }
 
+/// Declares a guest whose user has sudo without a password on purpose, for
+/// agents that cannot type one. Only a sandboxed guest may have it. The
+/// project on the guest installs the rule; artoo writes none.
+pub const sudo_tag = "sudo-agent";
+
 /// Shell snippets run as root through the guest agent; each prints what
 /// the check compares.
 pub const scripts = struct {
@@ -969,7 +975,7 @@ pub fn runChecks(ctx: *Context, c: *pve.Client, v: vms.Vm, cfg: Value, no_dns: b
         .{ .name = "hostname", .argv = &.{ "sh", "-c", scripts.names }, .judge = judgeNames },
         .{ .name = "user account", .argv = &.{ "sh", "-c", try scripts.account(a, user) }, .judge = judgeAccount },
         .{ .name = "payload files", .argv = &.{ "sh", "-c", try payloadScript(a, user) }, .judge = judgePayload },
-        .{ .name = "sudo asks password", .argv = &.{ "sh", "-c", try scripts.sudo(a, user) }, .judge = judgeSudo },
+        .{ .name = "sudo", .argv = &.{ "sh", "-c", try scripts.sudo(a, user) }, .judge = judgeSudo },
         .{ .name = "sshd hardening", .argv = &.{ "sh", "-c", scripts.sshd }, .judge = judgeSshd },
         .{ .name = "Ghostty terminfo", .argv = &.{ "sh", "-c", try scripts.terminfo(a, user) }, .judge = judgeTerminfo },
         .{ .name = "tools", .argv = &.{ "sh", "-c", if (edge) scripts.tools_edge else scripts.tools }, .judge = judgeTools },
@@ -987,6 +993,8 @@ pub fn runChecks(ctx: *Context, c: *pve.Client, v: vms.Vm, cfg: Value, no_dns: b
         .{ .name = "pending updates", .argv = &.{ "sh", "-c", apt.simulate_script }, .judge = judgePending },
         .{ .name = "reboot pending", .argv = &.{ "sh", "-c", scripts.reboot }, .judge = judgeReboot },
     };
+    // A guest tagged sudo-agent: its sudo row waits for the fence check.
+    var sudo: ?struct { row: usize, result: agent.Result } = null;
     for (guest_checks) |g| {
         if (!agent_ok) {
             try out.append(a, .{ .name = g.name, .status = .not_checked });
@@ -1002,12 +1010,18 @@ pub fn runChecks(ctx: *Context, c: *pve.Client, v: vms.Vm, cfg: Value, no_dns: b
         };
         var ch = try g.judge(ctx, r, v.name, fqdn);
         ch.name = g.name;
+        if (g.judge == judgeSudo and template.taggedWith(v.tags, sudo_tag)) sudo = .{ .row = out.items.len, .result = r };
         try out.append(a, ch);
     }
     // A guest tagged rex: `rex status`'s checks, the agent rows excepted.
     if (@import("../rex/guest.zig").tagged(v)) try out.appendSlice(a, try @import("../rex/state.zig").verifyChecks(ctx, c, v, agent_ok));
     try out.append(a, try alloyCheck(ctx, c, v, agent_ok, watched));
-    try out.append(a, try @import("vm_fence.zig").check(ctx, c, v));
+    const fence_row = try @import("vm_fence.zig").check(ctx, c, v);
+    try out.append(a, fence_row);
+    if (sudo) |s| {
+        out.items[s.row] = try declaredSudo(ctx, c, v.vmid, user, s.result, rex_setup.fenceFrom(v, fence_row));
+        out.items[s.row].name = "sudo";
+    }
     const sv = try @import("snapguard.zig").verifyCheck(ctx, c, try k.clean(ctx, v.name), v.vmid);
     try out.append(a, .{ .name = "snapshots", .status = sv.status, .detail = sv.detail });
     if (try backup.verifyCheck(ctx, c, v)) |bv| try out.append(a, .{ .name = "backup", .status = bv.status, .detail = bv.detail });
@@ -1257,10 +1271,42 @@ fn judgePayload(ctx: *Context, r: agent.Result, _: []const u8, _: []const u8) !C
 }
 
 fn judgeSudo(ctx: *Context, r: agent.Result, _: []const u8, _: []const u8) !Check {
-    // sudo: "a password is required"; sudo-rs (26.04): "interactive
-    // authentication is required".
-    const ok = !r.ok() and (std.mem.find(u8, r.err, "password is required") != null or std.mem.find(u8, r.err, "interactive authentication is required") != null);
-    return .{ .name = "", .status = if (ok) .ok else .failed, .detail = if (ok) "sudo -n refused without a password" else try k.clean(ctx, if (r.ok()) "sudo works without a password" else firstLine(r.err)) };
+    if (asksPassword(r)) return .{ .name = "", .status = .ok, .detail = "asks for a password" };
+    return .{ .name = "", .status = .failed, .detail = if (r.ok()) "works without a password; a sandboxed guest may declare it with the tag " ++ sudo_tag else try k.clean(ctx, firstLine(r.err)) };
+}
+
+/// Whether `sudo -n` was refused for want of a password. sudo: "a password
+/// is required"; sudo-rs (26.04): "interactive authentication is required".
+fn asksPassword(r: agent.Result) bool {
+    return !r.ok() and (std.mem.find(u8, r.err, "password is required") != null or std.mem.find(u8, r.err, "interactive authentication is required") != null);
+}
+
+/// The sudo row of a guest tagged `sudo-agent`: `r` is `sudo -n`'s answer.
+/// The guest user's private keys are read only when sudo needs no password.
+fn declaredSudo(ctx: *Context, c: *pve.Client, vmid: u32, user: []const u8, r: agent.Result, fence: permissions.Fence) !Check {
+    const a = ctx.arena;
+    var keys: std.ArrayList([]const u8) = .empty;
+    if (r.ok()) {
+        const script = try rex_guest.asUser(a, user, "h=$HOME\n" ++ permissions.keys_script ++ "\nprintf %s \"$keys\"");
+        const read = agent.sh(c, vmid, script, 60_000) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            else => {
+                defer ctx.diag = null;
+                return .{ .name = "", .status = .failed, .detail = try std.fmt.allocPrint(a, "works without a password, but ~/.ssh could not be read: {s}", .{try k.clean(ctx, ctx.diag orelse @errorName(err))}) };
+            },
+        };
+        if (!read.ok()) return .{ .name = "", .status = .failed, .detail = try std.fmt.allocPrint(a, "works without a password, but ~/.ssh could not be read: {s}", .{try k.clean(ctx, firstLine(read.err))}) };
+        var lines = std.mem.tokenizeScalar(u8, read.out, '\n');
+        while (lines.next()) |l| try keys.append(a, try k.clean(ctx, l));
+    }
+    return judgeDeclaredSudo(ctx, r, fence, keys.items);
+}
+
+fn judgeDeclaredSudo(ctx: *Context, r: agent.Result, fence: permissions.Fence, keys: []const []const u8) !Check {
+    if (asksPassword(r)) return .{ .name = "", .status = .warning, .detail = "tagged " ++ sudo_tag ++ ", but asks for a password: no rule on the guest grants it" };
+    if (!r.ok()) return .{ .name = "", .status = .failed, .detail = try k.clean(ctx, firstLine(r.err)) };
+    if (permissions.kindOf(fence, keys) == .sandboxed) return .{ .name = "", .status = .ok, .detail = "no password, as tagged " ++ sudo_tag ++ " (sandboxed)" };
+    return .{ .name = "", .status = .failed, .detail = try std.fmt.allocPrint(ctx.arena, "no password, tagged " ++ sudo_tag ++ ", but the guest is {s}", .{try permissions.reason(ctx.arena, fence, keys)}) };
 }
 
 /// Root or password login fails. A key exchange that still accepts a
@@ -1533,14 +1579,16 @@ pub const verify = struct {
         \\                newest backup (outside it: a warning, unless
         \\                tagged no-backup)
         \\  guest agent   cloud-init done; hostname and FQDN; the guest user's
-        \\                shell, home and files; sudo asks for a password;
-        \\                sshd allows no root or password login; terminfo and
-        \\                baseline tools; Tailscale installed, and enrolled
-        \\                only as a tagged node without routes or Tailscale
-        \\                SSH (on guests tagged tailnet); security updates
-        \\                without automatic reboot; a pending reboot
-        \\                (warning); enrolled with the watchdog, when one
-        \\                exists (not for guests tagged no-watch)
+        \\                shell, home and files; sudo asks for a password
+        \\                (or needs none on a sandboxed guest tagged
+        \\                sudo-agent); sshd allows no root or password
+        \\                login; terminfo and baseline tools; Tailscale
+        \\                installed, and enrolled only as a tagged node
+        \\                without routes or Tailscale SSH (on guests tagged
+        \\                tailnet); security updates without automatic
+        \\                reboot; a pending reboot (warning); enrolled with
+        \\                the watchdog, when one exists (not for guests
+        \\                tagged no-watch)
         \\  from here     SSH login with the pinned host key; the DNS record
         \\                on UniFi and the gateway's answer
         \\
@@ -1851,6 +1899,31 @@ test "judges" {
     try testing.expectEqual(ui.style.Status.failed, (try judgePayload(&ctx, .{ .code = 0, .out = "root /home/artoo/.vimrc\n", .err = "" }, "", "")).status);
 }
 
+test "sudo on a guest tagged sudo-agent: ok only when sandboxed" {
+    var h = try @import("../testkit.zig").Harness.init();
+    defer h.deinit();
+    var ctx: Context = .{ .arena = h.arena.allocator(), .gpa = testing.allocator, .io = testing.io, .out = &h.out.writer, .err = &h.err.writer, .env = &h.env };
+    const free: agent.Result = .{ .code = 0, .out = "", .err = "" };
+    const asks: agent.Result = .{ .code = 1, .out = "", .err = "sudo: interactive authentication is required\n" };
+    const broken: agent.Result = .{ .code = 1, .out = "", .err = "sudo: /etc/sudoers.d/x:1:1: syntax error\n" };
+    const key: []const []const u8 = &.{"id_ed25519"};
+    const Case = struct { r: agent.Result, fence: permissions.Fence, keys: []const []const u8 = &.{}, status: ui.style.Status, detail: []const u8 };
+    for ([_]Case{
+        .{ .r = free, .fence = .holds, .status = .ok, .detail = "no password, as tagged sudo-agent (sandboxed)" },
+        .{ .r = free, .fence = .none, .status = .failed, .detail = "no password, tagged sudo-agent, but the guest is trusted-reach (not fenced)" },
+        .{ .r = free, .fence = .holds, .keys = key, .status = .failed, .detail = "no password, tagged sudo-agent, but the guest is trusted-reach (fenced, but holds ~/.ssh/id_ed25519)" },
+        .{ .r = free, .fence = .{ .broken = "drift" }, .status = .failed, .detail = "no password, tagged sudo-agent, but the guest is trusted-reach (tagged fenced, but the fence does not hold: drift)" },
+        .{ .r = asks, .fence = .holds, .status = .warning, .detail = "tagged sudo-agent, but asks for a password: no rule on the guest grants it" },
+        .{ .r = broken, .fence = .holds, .status = .failed, .detail = "sudo: /etc/sudoers.d/x:1:1: syntax error" },
+    }) |case| {
+        const ch = try judgeDeclaredSudo(&ctx, case.r, case.fence, case.keys);
+        try testing.expectEqualStrings(case.detail, ch.detail);
+        try testing.expectEqual(case.status, ch.status);
+    }
+    // Untagged, the same guest fails and the detail names the tag.
+    try testing.expectEqualStrings("works without a password; a sandboxed guest may declare it with the tag sudo-agent", (try judgeSudo(&ctx, free, "", "")).detail);
+}
+
 test "dnsAnswer waits for a fresh record, bounded" {
     var h = try @import("../testkit.zig").Harness.init();
     defer h.deinit();
@@ -2012,7 +2085,7 @@ test "vm new: address from the pool, clone, cloud-init config, waits, pinned hos
         "✓ reserve address       done  bc:24:11:ab:cd:ef → 192.168.1.204",
         "client record  (none) → test-01, Fixed IP 192.168.1.204 on UniFi (the VM's MAC)\n",
         "UniFi client            ✓ ok           test-01, Fixed IP 192.168.1.204",
-        "sudo asks password      ✓ ok           sudo -n refused",
+        "sudo                    ✓ ok           asks for a password\n",
         "unattended updates      ✓ ok           security daily, no auto-reboot, not run yet",
         "config pending          ✓ ok           none\n",
         "pending updates         ✓ ok           none\n",

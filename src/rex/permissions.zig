@@ -51,6 +51,17 @@ pub fn reason(a: Allocator, fence: Fence, keys: []const []const u8) ![]const u8 
     return std.fmt.allocPrint(a, "trusted-reach (fenced, but holds {s})", .{list.items});
 }
 
+/// Shell lines that set `keys` to the names of the private keys in the
+/// `.ssh` of the home `$h`, one per line; run as the guest user.
+pub const keys_script =
+    \\keys=
+    \\for f in "$h"/.ssh/*; do
+    \\  [ -f "$f" ] || continue
+    \\  if head -n 1 "$f" 2>/dev/null | grep -q 'PRIVATE KEY'; then keys="$keys$(basename "$f")
+    \\"; fi
+    \\done
+;
+
 /// The guest's fish file that wraps `agy`, home-relative.
 pub const fish_path = ".config/fish/conf.d/artoo-agents.fish";
 

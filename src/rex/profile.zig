@@ -417,15 +417,10 @@ pub fn probeScript(a: Allocator, user: []const u8) ![]const u8 {
         \\printf ',"agy_hooks":'; b "$h/{s}"
         \\printf ',"pi_settings":'; b "$h/{s}"
         \\printf ',"fish":'; b "$h/{s}"
-        \\keys=
-        \\for f in "$h"/.ssh/*; do
-        \\  [ -f "$f" ] || continue
-        \\  if head -n 1 "$f" 2>/dev/null | grep -q 'PRIVATE KEY'; then keys="$keys$(basename "$f")
-        \\"; fi
-        \\done
+        \\{s}
         \\printf ',"ssh_keys":"%s"}}\n' "$(printf %s "$keys" | base64 -w0)"
         \\
-    , .{ manifest_path, Merge.claude_settings.target(), Merge.agy_settings.target(), Merge.agy_hooks.target(), Merge.pi_settings.target(), permissions.fish_path });
+    , .{ manifest_path, Merge.claude_settings.target(), Merge.agy_settings.target(), Merge.agy_hooks.target(), Merge.pi_settings.target(), permissions.fish_path, permissions.keys_script });
     return std.fmt.allocPrint(a, "{s} sh \"$@\"", .{try guest_mod.asUser(a, user, inner)});
 }
 

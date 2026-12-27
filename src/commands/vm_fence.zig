@@ -663,6 +663,7 @@ fn containsRule(list: []const Rule, r: Rule) bool {
 
 const testing = std.testing;
 const testkit = @import("../testkit.zig");
+const proc = @import("../proc.zig");
 const R = testkit.Gateway.FakeServer.Route;
 
 pub const test_ad: files.Addresses = .{ .pve = "192.168.1.10", .gateway = "192.168.1.1", .lan = "192.168.1.0/24", .pool = "192.168.1.200-192.168.1.254" };
@@ -993,6 +994,49 @@ test "vm fence: refuses role VMs, templates, foreign VMs; exceptions resolve gue
     try testing.expectEqual(testkit.Exit.refused, g.h.run(&root, try std.fmt.allocPrint(a, "vm fence naboo -n --config {s}", .{bad})));
     try testing.expect(std.mem.find(u8, g.h.stderr(), "never opened") != null);
     try testing.expectEqual(@as(usize, 0), g.srv.unused());
+}
+
+/// Stands in for ssh: refused, and nothing leaves the machine.
+fn noSsh(_: ?*anyopaque, _: std.Io, _: std.mem.Allocator, _: []const []const u8, _: ?[]const u8, _: std.Io.Timeout) proc.TimedError!proc.Result {
+    return .{ .code = 255, .stdout = "", .stderr = "ssh: refused by the test\n" };
+}
+
+test "vm verify: sudo without a password on a fenced guest tagged sudo-agent, with and without a private key" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const want = try rules(a, .{ .ad = test_ad, .edge = "192.168.1.200", .services = &.{.{ .name = "grafana", .port = 3000 }}, .watch = "192.168.1.202" });
+    const list = try std.mem.replaceOwned(u8, a, fenced_list, "artoo;fenced", "artoo;fenced;sudo-agent");
+    const cfg = try std.mem.replaceOwned(u8, a, cfg_naboo_fenced, "artoo;fenced", "artoo;fenced;sudo-agent");
+    for ([_]struct { keys: []const u8, row: []const u8 }{
+        .{ .keys = "", .row = "sudo                    ✓ ok           no password, as tagged sudo-agent (sandboxed)\n" },
+        .{ .keys = "id_ed25519\n", .row = "sudo                    ✗ failed       no password, tagged sudo-agent, but the guest is trusted-reach (fenced, but holds ~/.ssh/id_ed25519)\n" },
+    }) |case| {
+        var routes: std.ArrayList(R) = .empty;
+        try routes.appendSlice(a, &.{
+            ok("GET /api2/json/nodes/pve/qemu ", list),
+            ok("/qemu/201/config ", cfg),
+            ok("/qemu/201/status/current ", "{\"data\":{\"status\":\"running\"}}"),
+            ok("/qemu/201/pending ", empty),
+            ok("/qemu/201/agent/ping ", "{\"data\":{\"result\":{}}}"),
+            ok("/qemu/201/snapshot ", "{\"data\":[{\"name\":\"current\"}]}"),
+        });
+        // Every guest check answers "exit 0, no output" (sudo -n works);
+        // then Alloy's, then the names of the private keys.
+        for (0..14) |i| try routes.appendSlice(a, &.{
+            ok("POST /api2/json/nodes/pve/qemu/201/agent/exec ", pid),
+            ok("/qemu/201/agent/exec-status", try agentOut(a, if (i == 13) case.keys else "")),
+        });
+        const reads = try onReads(a, list, cfg, all_options, try rulesBody(a, want), "{\"data\":[{\"name\":\"ipfilter-net0\"}]}");
+        try routes.appendSlice(a, reads);
+        try routes.append(a, ok("GET /api2/json/nodes/pve/qemu/201/firewall/ipset/ipfilter-net0 ", "{\"data\":[{\"cidr\":\"192.168.1.201\"}]}"));
+        var g: testkit.Gateway = undefined;
+        try g.initRoutes(routes.items);
+        defer g.deinit();
+        g.h.hooks.runner = .{ .runFn = noSsh };
+        _ = g.h.run(&root, "vm verify naboo --no-dns");
+        try expectLines(g.h.stdout(), &.{ case.row, "fence                   ✓ ok           12 rules, only source 192.168.1.201\n" });
+    }
 }
 
 test "vm show: the fence on, in drift, or a firewall not written by vm fence" {
