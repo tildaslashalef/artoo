@@ -936,7 +936,7 @@ the last column says otherwise. Any failure → exit 8.
 | config pending | no Proxmox keys waiting for a restart (§9.13) | warning |
 | Rex | on a guest tagged `rex`: `rex status`'s checks (§18.7), the agent rows excepted | not checked without an answering agent |
 | Alloy | enrolled and running (§9.9) | not checked without a `role-watch` VM, on the watchdog itself, or on a guest tagged `no-watch` |
-| fence | §9.11, on a guest tagged `fenced` | warning: the datacenter firewall is off; not checked on a guest that is not fenced |
+| fence | §9.11, on a guest tagged `fenced` | warning: the datacenter firewall is off, or its state could not be read; not checked on a guest that is not fenced |
 | snapshots | the VM's snapshots can be read; the detail counts them (and artoo's) | warning: an artoo-owned snapshot older than `guests.snapshot_max_age_days`, naming `vm snap prune VM` (§9.16) |
 | backup | only with `backup.pool` set (no row otherwise): the guest is in the pool; the detail gives its newest backup on the pool's jobs' storages, or "no backup yet" (§9.19) | warning: an expected guest (§9.19) not in the pool, naming `backup add VM`; in the pool but no job selects it; the pool or a storage not read. Not checked: a guest outside the pool that is not expected there (tag `no-backup`, `role-edge`, `role-watch`, a template, a VM artoo did not make) |
 | SSH key login | from the workstation, strict host key keyed by VM name | |
@@ -1835,8 +1835,12 @@ guest; it is not an nftables policy in the VM.
   every VM's firewall. A fence that differs from the derived one (a new
   service, a moved watchdog, `ssh-jump` or `fence-internet` added or
   removed with `vm set`, a
-  rule edited by hand) is **drift**: shown, never repaired silently; `vm
-  fence VM` converges it.
+  rule edited or disabled by hand, or narrowed with a field artoo never
+  sets, such as an interface or a source port) is **drift**: shown, never
+  repaired silently; `vm fence VM` converges it. A network card other
+  than `net0` without `firewall=1` is drift too, since no rule filters
+  it; artoo does not change that card, so writing the fence is refused
+  (below).
 - **Per-guest exceptions live in the config**, never in one-off flags, so
   every re-run derives the same fence: `guests.fence_allow_out`, entries
   `VM PEER PROTO PORTS` separated by `;` — e.g. `hoth naboo tcp 5432; hoth
@@ -1855,7 +1859,10 @@ guest; it is not an nftables policy in the VM.
   router's forwarding, §9.8); no static address; an edge VM that exists
   but is not running (its routes, and so rule 1, are unknown; a failed
   read of its routes fails the command too); a watchdog that exists
-  without a static address (rule 5 needs it). `--off` reads neither the
+  without a static address (rule 5 needs it); a network card other than
+  `net0` without `firewall=1` (`edge setup`, `watch setup`, `svc` and
+  `vm rename` refuse a guest whose firewall they would write for the
+  same reason). `--off` reads neither the
   edge VM nor the watchdog. The guest may be stopped: the fence applies
   when it starts.
 - **High-impact** (§3.4): typed confirmation, or `--yes --confirm VM`.

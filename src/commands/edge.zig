@@ -231,9 +231,13 @@ pub const Rule = struct {
     proto: []const u8 = "",
     dport: []const u8 = "",
     comment: []const u8,
+    /// What a rule read from Proxmox has that artoo never sets: "disabled",
+    /// or a field that narrows it ("sport 53"). Empty on artoo's rules, so
+    /// such a rule never equals one of them.
+    extra: []const u8 = "",
 
     pub fn eql(r: Rule, o: Rule) bool {
-        inline for (.{ "type", "action", "macro", "source", "dest", "proto", "dport" }) |f|
+        inline for (.{ "type", "action", "macro", "source", "dest", "proto", "dport", "extra" }) |f|
             if (!std.mem.eql(u8, @field(r, f), @field(o, f))) return false;
         return true;
     }
@@ -274,6 +278,9 @@ pub const HostState = struct {
     ipset_ok: bool = false,
     ipset_exists: bool = false,
     nic_ok: bool = false,
+    /// A network card other than net0 without `firewall=1`: no rule applies
+    /// to its traffic. artoo gives its guests net0 only.
+    open_nic: ?[]const u8 = null,
     net0: []const u8 = "",
     address: []const u8 = "",
 };
@@ -283,9 +290,11 @@ pub const HostSteps = struct {
     ipset: bool = false,
     nic: bool = false,
     options: bool = false,
+    /// Never applied: `refuseOpenNic` stops a write before its plan.
+    open_nic: bool = false,
 
     pub fn any(h: HostSteps) bool {
-        return h.rules or h.ipset or h.nic or h.options;
+        return h.rules or h.ipset or h.nic or h.options or h.open_nic;
     }
 };
 
@@ -298,6 +307,43 @@ fn fieldText(a: std.mem.Allocator, v: Value, key: []const u8) ![]const u8 {
     };
 }
 
+/// What `r` has that artoo never sets, or "".
+fn ruleExtra(a: std.mem.Allocator, r: Value) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    if (!std.mem.eql(u8, try fieldText(a, r, "enable"), "1")) try out.appendSlice(a, "disabled");
+    for ([_][]const u8{ "iface", "sport", "icmp-type" }) |f| {
+        const t = try fieldText(a, r, f);
+        if (t.len > 0) try out.print(a, "{s}{s} {s}", .{ if (out.items.len > 0) ", " else "", f, t });
+    }
+    return out.items;
+}
+
+/// Whether a `netN` value has `firewall=1`.
+fn nicFiltered(value: []const u8) bool {
+    var it = std.mem.tokenizeScalar(u8, value, ',');
+    while (it.next()) |part| if (std.mem.eql(u8, part, "firewall=1")) return true;
+    return false;
+}
+
+/// The first `netN` other than net0 without `firewall=1`, or null.
+fn openNic(cfg: Value) ?[]const u8 {
+    if (cfg != .object) return null;
+    var it = cfg.object.iterator();
+    while (it.next()) |e| {
+        const n = std.mem.cutPrefix(u8, e.key_ptr.*, "net") orelse continue;
+        _ = std.fmt.parseInt(u8, n, 10) catch continue;
+        if (std.mem.eql(u8, n, "0") or e.value_ptr.* != .string) continue;
+        if (!nicFiltered(e.value_ptr.string)) return e.key_ptr.*;
+    }
+    return null;
+}
+
+/// Before a plan that writes a host firewall: it cannot hold while a second
+/// card is unfiltered, and artoo does not touch a card it did not make.
+pub fn refuseOpenNic(ctx: *Context, vm: vms.Vm, hs: HostState) !void {
+    if (hs.open_nic) |n| return ctx.fail(error.Refused, "{s} has a second network card, {s}, without firewall=1: no rule filters it; remove it, or set firewall=1 on it in Proxmox, first", .{ vm.name, n });
+}
+
 pub fn readHost(c: *pve.Client, vm: vms.Vm) !HostState {
     const ctx = c.ctx;
     const a = ctx.arena;
@@ -305,7 +351,8 @@ pub fn readHost(c: *pve.Client, vm: vms.Vm) !HostState {
     const cfg = try vms.config(c, vm.vmid);
     hs.net0 = pve.str(cfg, "net0") orelse "";
     hs.address = life.staticAddress(cfg) orelse return ctx.fail(error.Refused, "{s} has no static address (ipconfig0)", .{vm.name});
-    hs.nic_ok = std.mem.find(u8, hs.net0, "firewall=1") != null;
+    hs.nic_ok = nicFiltered(hs.net0);
+    hs.open_nic = openNic(cfg);
     const opts = try c.get(try c.nodePath("/qemu/{d}/firewall/options", .{vm.vmid}));
     hs.options_ok = true;
     for (host_options) |o| {
@@ -322,6 +369,7 @@ pub fn readHost(c: *pve.Client, vm: vms.Vm) !HostState {
             .proto = try fieldText(a, r, "proto"),
             .dport = try fieldText(a, r, "dport"),
             .comment = try fieldText(a, r, "comment"),
+            .extra = try ruleExtra(a, r),
         });
     }
     hs.rules = rules.items;
@@ -338,7 +386,7 @@ pub fn hostSteps(want: []const Rule, hs: HostState) HostSteps {
     const same = hs.rules.len == want.len and for (hs.rules, want) |h, w| {
         if (!h.eql(w)) break false;
     } else true;
-    return .{ .rules = !same, .ipset = !hs.ipset_ok, .nic = !hs.nic_ok, .options = !hs.options_ok };
+    return .{ .rules = !same, .ipset = !hs.ipset_ok, .nic = !hs.nic_ok, .options = !hs.options_ok, .open_nic = hs.open_nic != null };
 }
 
 /// Rules, IP set and NIC first; the options (enable, DROP policies) last,
@@ -458,6 +506,7 @@ const SetupOp = struct {
         op.steps = try plannedSteps(ctx.arena, op.managed, op.state);
         op.host_rules = try ctx.arena.dupe(Rule, &hostRules(ad));
         op.host = try readHost(op.c, op.vm);
+        try refuseOpenNic(ctx, op.vm, op.host);
         op.host_steps = hostSteps(op.host_rules, op.host);
         op.fp = try std.fmt.allocPrint(ctx.arena, "{s}|{s}|{}{}{}{}", .{ op.state.raw, op.host.net0, op.host_steps.rules, op.host_steps.ipset, op.host_steps.nic, op.host_steps.options });
     }
@@ -1118,6 +1167,29 @@ test "edge setup -n: finds the role-edge VM, probes once, plans every step, writ
             return error.TestUnexpectedResult;
         }
     }
+}
+
+test "openNic, ruleExtra: a second card without firewall=1, a disabled or narrowed rule" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = struct {
+        fn f(al: std.mem.Allocator, s: []const u8) !Value {
+            return std.json.parseFromSliceLeaky(Value, al, s, .{});
+        }
+    }.f;
+    try testing.expect(openNic(try parse(a, "{\"net0\":\"virtio=A,bridge=vmbr0\",\"name\":\"naboo\"}")) == null);
+    try testing.expect(openNic(try parse(a, "{\"net0\":\"virtio=A,firewall=1\",\"net1\":\"virtio=B,bridge=vmbr0,firewall=1\"}")) == null);
+    try testing.expectEqualStrings("net1", openNic(try parse(a, "{\"net0\":\"virtio=A,firewall=1\",\"net1\":\"virtio=B,bridge=vmbr0\"}")).?);
+    try testing.expectEqualStrings("net12", openNic(try parse(a, "{\"net12\":\"virtio=B,firewall=0\"}")).?);
+    try testing.expectEqualStrings("", try ruleExtra(a, try parse(a, "{\"enable\":1,\"dport\":\"53\"}")));
+    try testing.expectEqualStrings("disabled", try ruleExtra(a, try parse(a, "{\"enable\":0}")));
+    try testing.expectEqualStrings("disabled", try ruleExtra(a, try parse(a, "{}")));
+    try testing.expectEqualStrings("iface net1, sport 53", try ruleExtra(a, try parse(a, "{\"enable\":\"1\",\"sport\":\"53\",\"iface\":\"net1\"}")));
+    const drop: Rule = .{ .type = "out", .action = "DROP", .comment = "" };
+    var off = drop;
+    off.extra = "disabled";
+    try testing.expect(drop.eql(drop) and !drop.eql(off));
 }
 
 test "hostRules: Proxmox and UniFi are dropped before any outbound accept; SSH in only from Proxmox" {

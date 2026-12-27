@@ -568,7 +568,9 @@ const RenameOp = struct {
             } else continue;
             const want = try vm_fence.rules(a, try vm_fence.inputsWith(ctx, op.c, lab, x, routes, allow));
             try wants.append(a, .{ .name = x.name, .rules = want });
-            const have = (try vm_fence.readState(op.c, x, want)).host.rules;
+            const state = try vm_fence.readState(op.c, x, want);
+            try edge.refuseOpenNic(ctx, x, state.host);
+            const have = state.host.rules;
             var changed = false;
             for (0..@max(have.len, want.len)) |i| {
                 const h: ?edge.Rule = if (i < have.len) have[i] else null;
@@ -1552,7 +1554,7 @@ test "vm rename: the plan shows the rule diff of every fence it re-applies" {
         rt("GET /api2/json/nodes/pve/qemu/201/config", cfg_body),
         rt("GET /api2/json/nodes/pve/qemu/207/config", "{\"data\":{\"name\":\"endor\",\"net0\":\"virtio=BC:24:11:00:00:07,bridge=vmbr0,firewall=1\",\"ipconfig0\":\"ip=192.168.1.240/24,gw=192.168.1.1\",\"tags\":\"artoo;fenced\",\"digest\":\"d7\"}}"),
         rt("GET /api2/json/nodes/pve/qemu/207/firewall/options", "{\"data\":{}}"),
-        rt("GET /api2/json/nodes/pve/qemu/207/firewall/rules", "{\"data\":[{\"pos\":0,\"type\":\"out\",\"action\":\"ACCEPT\",\"dest\":\"192.168.1.230\",\"proto\":\"tcp\",\"dport\":\"5432\",\"comment\":\"artoo: allow-out naboo (config)\"}]}"),
+        rt("GET /api2/json/nodes/pve/qemu/207/firewall/rules", "{\"data\":[{\"pos\":0,\"enable\":1,\"type\":\"out\",\"action\":\"ACCEPT\",\"dest\":\"192.168.1.230\",\"proto\":\"tcp\",\"dport\":\"5432\",\"comment\":\"artoo: allow-out naboo (config)\"}]}"),
         rt("GET /api2/json/nodes/pve/qemu/207/firewall/ipset", "{\"data\":[]}"),
     });
     var g: testkit.Gateway = undefined;

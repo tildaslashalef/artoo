@@ -122,6 +122,7 @@ pub fn describe(a: std.mem.Allocator, r: Rule) ![]const u8 {
     if (r.dport.len > 0) try s.print(a, " {s}", .{r.dport});
     if (r.source.len > 0) try s.print(a, " from {s}", .{r.source});
     if (r.dest.len > 0) try s.print(a, " to {s}", .{r.dest});
+    if (r.extra.len > 0) try s.print(a, " ({s})", .{r.extra});
     return s.items;
 }
 
@@ -302,6 +303,7 @@ pub fn readState(c: *pve.Client, v: vms.Vm, want: []const Rule) !State {
 
 /// The first difference, for drift messages.
 pub fn firstDrift(a: std.mem.Allocator, s: State, want: []const Rule) ![]const u8 {
+    if (s.host.open_nic) |n| return std.fmt.allocPrint(a, "{s}, a second network card, has no firewall=1: no rule filters it", .{n});
     if (s.steps.rules) {
         const d = try diff(a, s.host.rules, want);
         if (d.changes.len > 0) {
@@ -318,8 +320,14 @@ pub fn firstDrift(a: std.mem.Allocator, s: State, want: []const Rule) ![]const u
 
 /// Whether the datacenter firewall is on (VM firewalls apply only then);
 /// null when it cannot be read.
-pub fn datacenterOn(c: *pve.Client) ?bool {
-    const opts = c.get("/cluster/firewall/options") catch return null;
+pub fn datacenterOn(c: *pve.Client) !?bool {
+    const opts = c.get("/cluster/firewall/options") catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        else => {
+            c.ctx.diag = null;
+            return null;
+        },
+    };
     return switch (pve.obj(opts, "enable")) {
         .integer => |n| n == 1,
         .string => |t| std.mem.eql(u8, t, "1"),
@@ -364,7 +372,8 @@ pub fn check(ctx: *Context, c: *pve.Client, v: vms.Vm) !vm_new.Check {
     };
     const s = try readState(c, v, want);
     if (s.steps.any()) return .{ .name = label, .status = .failed, .detail = try std.fmt.allocPrint(ctx.arena, "drift — {s}; 'artoo vm fence {s}'", .{ try firstDrift(ctx.arena, s, want), v.name }) };
-    if (datacenterOn(c) == false) return .{ .name = label, .status = .warning, .detail = "datacenter firewall off: the fence has no effect" };
+    const on = try datacenterOn(c) orelse return .{ .name = label, .status = .warning, .detail = "rules as derived, but the datacenter firewall's state could not be read" };
+    if (!on) return .{ .name = label, .status = .warning, .detail = "datacenter firewall off: the fence has no effect" };
     return .{ .name = label, .status = .ok, .detail = try std.fmt.allocPrint(ctx.arena, "{d} rules, only source {s}", .{ want.len, s.host.address }) };
 }
 
@@ -399,6 +408,7 @@ const FenceOp = struct {
             op.want = try rules(a, op.inputs);
         }
         op.state = try readState(op.c, op.vm, op.want);
+        if (!op.off) try edge.refuseOpenNic(ctx, op.vm, op.state.host);
         const opts = try op.c.get(try op.c.nodePath("/qemu/{d}/firewall/options", .{op.vm.vmid}));
         var set: std.ArrayList([]const u8) = .empty;
         for (edge.host_options) |o| {
@@ -411,7 +421,7 @@ const FenceOp = struct {
             .string => |t| std.mem.eql(u8, t, "1"),
             else => false,
         };
-        if (!op.off) op.dc_on = datacenterOn(op.c);
+        if (!op.off) op.dc_on = try datacenterOn(op.c);
         const h = op.state.steps;
         op.fp = try std.fmt.allocPrint(a, "{s}|{s}|{d}|{}{}{}{}|{}", .{ op.state.host.net0, op.vm.tags, op.state.host.rules.len, h.rules, h.ipset, h.nic, h.options, op.enabled });
     }
@@ -631,6 +641,7 @@ pub fn follow(ctx: *Context, c: *pve.Client, lab: Lab, v: vms.Vm, routes: []cons
     const want = try rules(ctx.arena, try inputsFor(ctx, c, lab, v, routes));
     const st = try readState(c, v, want);
     if (st.converged()) return null;
+    try edge.refuseOpenNic(ctx, v, st.host);
     return .{ .vm = v, .want = want, .state = st, .opens = opens };
 }
 
@@ -996,6 +1007,18 @@ test "vm fence: refuses role VMs, templates, foreign VMs; exceptions resolve gue
     try testing.expectEqual(@as(usize, 0), g.srv.unused());
 }
 
+test "vm fence: a second network card without firewall=1 is refused before the plan" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cfg = try std.mem.replaceOwned(u8, a, cfg_naboo, "\"ipconfig0\"", "\"net1\":\"virtio=BC:24:11:00:00:02,bridge=vmbr0\",\"ipconfig0\"");
+    var g: testkit.Gateway = undefined;
+    try g.initRoutes(try onReads(a, qemu_list, cfg, "{\"data\":{}}", empty, empty));
+    defer g.deinit();
+    try testing.expectEqual(testkit.Exit.refused, g.h.run(&root, "vm fence naboo -y --confirm naboo"));
+    try testing.expectEqualStrings("artoo: naboo has a second network card, net1, without firewall=1: no rule filters it; remove it, or set firewall=1 on it in Proxmox, first\n", g.h.stderr());
+}
+
 /// Stands in for ssh: refused, and nothing leaves the machine.
 fn noSsh(_: ?*anyopaque, _: std.Io, _: std.mem.Allocator, _: []const []const u8, _: ?[]const u8, _: std.Io.Timeout) proc.TimedError!proc.Result {
     return .{ .code = 255, .stdout = "", .stderr = "ssh: refused by the test\n" };
@@ -1008,14 +1031,23 @@ test "vm verify: sudo without a password on a fenced guest tagged sudo-agent, wi
     const want = try rules(a, .{ .ad = test_ad, .edge = "192.168.1.200", .services = &.{.{ .name = "grafana", .port = 3000 }}, .watch = "192.168.1.202" });
     const list = try std.mem.replaceOwned(u8, a, fenced_list, "artoo;fenced", "artoo;fenced;sudo-agent");
     const cfg = try std.mem.replaceOwned(u8, a, cfg_naboo_fenced, "artoo;fenced", "artoo;fenced;sudo-agent");
-    for ([_]struct { keys: []const u8, row: []const u8 }{
+    const fence_ok = "fence                   ✓ ok           12 rules, only source 192.168.1.201\n";
+    for ([_]struct { keys: []const u8, datacenter: []const u8 = "{\"data\":{\"enable\":1}}", disabled: bool = false, net1: bool = false, row: []const u8, fence: []const u8 = fence_ok }{
         .{ .keys = "", .row = "sudo                    ✓ ok           no password, as tagged sudo-agent (sandboxed)\n" },
+        // Not a firewall that is on: the answer has no options at all.
+        .{ .keys = "", .datacenter = "not json", .row = "sudo                    ✗ failed       no password, tagged sudo-agent, but the guest is trusted-reach (tagged fenced, but the fence does not hold: ", .fence = "fence                   ▲ warning      rules as derived, but the datacenter firewall's state could not be read\n" },
+        .{ .keys = "", .disabled = true, .row = "sudo                    ✗ failed       no password, tagged sudo-agent, but the guest is trusted-reach (tagged fenced, but the fence does not hold: drift", .fence = "fence                   ✗ failed       drift — rule 7: OUT DROP to 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,169.254.0.0/16 (disabled) instead of OUT DROP to 10.0.0.0/8" },
+        .{ .keys = "", .net1 = true, .row = "sudo                    ✗ failed       no password, tagged sudo-agent, but the guest is trusted-reach (tagged fenced, but the fence does not hold: drift", .fence = "fence                   ✗ failed       drift — net1, a second network card, has no firewall=1: no rule filters it" },
         .{ .keys = "id_ed25519\n", .row = "sudo                    ✗ failed       no password, tagged sudo-agent, but the guest is trusted-reach (fenced, but holds ~/.ssh/id_ed25519)\n" },
     }) |case| {
+        const read_cfg = if (case.net1) try std.mem.replaceOwned(u8, a, cfg, "\"ipconfig0\"", "\"net1\":\"virtio=BC:24:11:00:00:02,bridge=vmbr0\",\"ipconfig0\"") else cfg;
+        const all_on = try rulesBody(a, want);
+        const drop = "\"comment\":\"artoo: no other private IPv4\",\"enable\":";
+        const rules_read = if (case.disabled) try std.mem.replaceOwned(u8, a, all_on, drop ++ "1", drop ++ "0") else all_on;
         var routes: std.ArrayList(R) = .empty;
         try routes.appendSlice(a, &.{
             ok("GET /api2/json/nodes/pve/qemu ", list),
-            ok("/qemu/201/config ", cfg),
+            ok("/qemu/201/config ", read_cfg),
             ok("/qemu/201/status/current ", "{\"data\":{\"status\":\"running\"}}"),
             ok("/qemu/201/pending ", empty),
             ok("/qemu/201/agent/ping ", "{\"data\":{\"result\":{}}}"),
@@ -1027,15 +1059,16 @@ test "vm verify: sudo without a password on a fenced guest tagged sudo-agent, wi
             ok("POST /api2/json/nodes/pve/qemu/201/agent/exec ", pid),
             ok("/qemu/201/agent/exec-status", try agentOut(a, if (i == 13) case.keys else "")),
         });
-        const reads = try onReads(a, list, cfg, all_options, try rulesBody(a, want), "{\"data\":[{\"name\":\"ipfilter-net0\"}]}");
-        try routes.appendSlice(a, reads);
+        const reads = try onReads(a, list, read_cfg, all_options, rules_read, "{\"data\":[{\"name\":\"ipfilter-net0\"}]}");
+        try routes.appendSlice(a, reads[0 .. reads.len - 1]);
+        try routes.append(a, ok("/cluster/firewall/options ", case.datacenter));
         try routes.append(a, ok("GET /api2/json/nodes/pve/qemu/201/firewall/ipset/ipfilter-net0 ", "{\"data\":[{\"cidr\":\"192.168.1.201\"}]}"));
         var g: testkit.Gateway = undefined;
         try g.initRoutes(routes.items);
         defer g.deinit();
         g.h.hooks.runner = .{ .runFn = noSsh };
         _ = g.h.run(&root, "vm verify naboo --no-dns");
-        try expectLines(g.h.stdout(), &.{ case.row, "fence                   ✓ ok           12 rules, only source 192.168.1.201\n" });
+        try expectLines(g.h.stdout(), &.{ case.row, case.fence });
     }
 }
 

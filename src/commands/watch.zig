@@ -418,6 +418,7 @@ const SetupOp = struct {
         op.steps = try plannedSteps(ctx.arena, op.managed, op.state);
         op.host_rules = try ctx.arena.dupe(Rule, &hostRules(op.lab));
         op.host = try edge.readHost(op.c, op.vm);
+        try edge.refuseOpenNic(ctx, op.vm, op.host);
         op.host_steps = edge.hostSteps(op.host_rules, op.host);
         op.fp = try std.fmt.allocPrint(ctx.arena, "{s}|{s}|{}{}{}{}", .{ op.state.raw, op.host.net0, op.host_steps.rules, op.host_steps.ipset, op.host_steps.nic, op.host_steps.options });
     }
