@@ -180,7 +180,7 @@ pub const read_script =
 ++ revoked_path ++ "\n" ++
     \\h=$(getent passwd "$u" | cut -d: -f6)
     \\[ -d "$h" ] || { echo 'no home for the guest user' >&2; exit 1; }
-    \\c=$(sshd -G -C "user=$u,host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport=22" 2>/dev/null) || { echo 'sshd -G failed' >&2; exit 1; }
+    \\c=$(sshd -G -T -C "user=$u,host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport=22" 2>/dev/null) || { echo 'sshd -G failed' >&2; exit 1; }
     \\p=$(printf '%s\n' "$c" | sed -n 's/^[Rr]evoked[Kk]eys //p' | head -n 1)
     \\printf 'sshd %s\n' "${p:-none}"
     \\if [ -f "$p" ]; then echo 'file yes'; else echo 'file no'; fi

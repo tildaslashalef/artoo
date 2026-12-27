@@ -2573,7 +2573,7 @@ destructive: the typed target is the VM's name, or `every-guest` with
   2. `/etc/ssh/sshd_config.d/10-artoo-revoked.conf` with `RevokedKeys`,
      only once that file exists: without it sshd refuses every key, and
      `sshd -t` notices neither;
-  3. `sshd -G`, asked for the guest user, names artoo's list and
+  3. `sshd -G -T -C`, asked for the guest user, names artoo's list and
      `sshd -t` passes;
   4. a running `ssh.service` reloaded; when this or step 3 fails, a
      drop-in written by this run is removed again and the run stops;

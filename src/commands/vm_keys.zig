@@ -134,7 +134,7 @@ const revoke_script =
     \\  mv -f "$conf.new" "$conf"
     \\fi
     \\good=yes
-    \\[ "$(sshd -G -C "user=$1,host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport=22" 2>/dev/null | sed -n 's/^[Rr]evoked[Kk]eys //p' | head -n 1)" = "$list" ] || good=no
+    \\[ "$(sshd -G -T -C "user=$1,host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport=22" 2>/dev/null | sed -n 's/^[Rr]evoked[Kk]eys //p' | head -n 1)" = "$list" ] || good=no
     \\if [ $good = yes ] && [ -d /run/sshd ]; then sshd -t || good=no; fi
     \\if [ $good = yes ] && systemctl is-active --quiet ssh.service; then systemctl reload ssh.service || good=no; fi
     \\if [ $good = no ]; then
@@ -804,7 +804,7 @@ test "the guest scripts, run by sh against stand-ins for sshd and the system" {
         .{ "runuser", "#!/bin/sh\nshift 3\nexec \"$@\"\n" },
         .{ "timeout", "#!/bin/sh\nshift\nexec \"$@\"\n" },
         .{ "systemctl", "#!/bin/sh\necho \"$*\" >> DIR/calls\n" },
-        .{ "sshd", "#!/bin/sh\n[ \"$1\" = -G ] || exit 0\nr=none\nif [ ! -e DIR/deaf ] && [ -f DIR/etc/sshd_config.d/10-artoo-revoked.conf ]; then r=$(sed -n 's/^RevokedKeys //p' DIR/etc/sshd_config.d/10-artoo-revoked.conf); fi\necho \"port 22\"\necho \"revokedkeys $r\"\n" },
+        .{ "sshd", "#!/bin/sh\n[ \"$1\" = -G ] || exit 0\ncase \"$*\" in *-C*) case \"$*\" in *-T*) ;; *) echo '-C without -T' >&2; exit 1 ;; esac ;; esac\nr=none\nif [ ! -e DIR/deaf ] && [ -f DIR/etc/sshd_config.d/10-artoo-revoked.conf ]; then r=$(sed -n 's/^RevokedKeys //p' DIR/etc/sshd_config.d/10-artoo-revoked.conf); fi\necho \"port 22\"\necho \"revokedkeys $r\"\n" },
     };
     const local = struct {
         fn f(al: std.mem.Allocator, text: []const u8, d: []const u8) ![]const u8 {
