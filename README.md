@@ -60,7 +60,7 @@ Dry run: nothing was sent.
 | Task | Commands |
 | --- | --- |
 | **Create a guest** in one command: clone the Ubuntu template, a static address from the pool, the reservation and DNS name on the gateway, cloud-init, the pinned SSH host key, readiness checks | `vm new`, `vm verify` |
-| **Work on guests**: SSH, checksum-verified copies, plain `ssh`/`scp`/`rsync` through a generated config, sudo passwords on several machines | `vm ssh`, `vm cp`, `vm ssh-config`, `vm password` |
+| **Work on guests**: SSH, checksum-verified copies, plain `ssh`/`scp`/`rsync` through a generated config, sudo passwords on several machines, a lost device's SSH key taken off every guest | `vm ssh`, `vm cp`, `vm ssh-config`, `vm password`, `vm keys rm` |
 | **Change and keep them**: power, CPU and memory, disk growth, snapshots before changes, a rename everywhere the name lives, removal with every record | `vm set`, `vm disk grow`, `vm snap`, `vm rename`, `vm rm` |
 | **Keep them patched**: pending updates on one guest or all, reboots only where a guest asks for one | `vm upgrade --all`, `vm reboot --pending` |
 | **Give a service a name** with a real certificate: an edge VM runs Caddy with a Let's Encrypt wildcard for `*.apps.<domain>` | `edge setup`, `svc add` |

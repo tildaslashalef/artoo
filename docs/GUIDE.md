@@ -125,7 +125,8 @@ and types the passphrase; an agent never asks for it. SSH keys stay per
 machine: on the new one, set `pve.ssh_identity` and
 `guests.ssh_public_key` to its own key and add that to root's
 `authorized_keys` on Proxmox. Guests take keys only when made: list the
-new key in `guests.extra_ssh_keys` where `vm new` runs.
+new key in `guests.extra_ssh_keys` where `vm new` runs. A lost or retired
+key comes off existing guests with `artoo vm keys rm` (§6).
 
 **Guest passwords** live on the machine that made or last reset them.
 `config export --guest-passwords` carries them; `artoo vm password VM
@@ -201,6 +202,7 @@ artoo vm verify --all [--full]           # every guest; --full: every check
 artoo vm ssh naboo [-- CMD]              # host key pinned through the guest agent
 artoo vm password naboo [--show]         # sudo/console password to the clipboard (terminal only)
 artoo vm password naboo --reset -n       # a new password through the guest agent (SPEC §9.17)
+artoo vm keys rm old-laptop --all -n     # take an SSH key off every guest and revoke it (SPEC §9.20)
 artoo vm ssh-config                      # ~/.artoo/ssh_config: plain ssh/scp/rsync, as strict as vm ssh
 artoo vm cp ./bin/tool naboo:bin/        # as the guest user; SHA-256 checked on the far side
 artoo vm cp -r bespin:site naboo:        # guest to guest, relayed through the workstation
@@ -777,6 +779,7 @@ Each credential is entered by the operator with `artoo auth set NAME`
 | `router status`: route not approved | The device's tag (`tag:lab-router`), or the policy's `autoApprovers` without the credential |
 | `vm ssh … -- CMD` fails with a fish error | The login shell is fish: wrap in `sh -c "'…'"` |
 | `ssh NAME` refuses a changed host key after `vm rename` or a rebuild | `artoo vm ssh-config --repin NAME`, after checking the fingerprints |
+| `vm verify` warns "SSH keys … not in the config" | A key someone added, or an old one cloud-init put back from Proxmox's copy: list it in `guests.extra_ssh_keys` if it belongs, else `artoo vm keys rm FINGERPRINT --all` (§6) |
 | `vm fence` says the fence has no effect; `vm verify` warns on it | The datacenter firewall is off (§10) |
 | A removed VM's client reappears on UniFi | UniFi re-creates a client it still counts as connected: wait until it shows **offline**, then remove it |
 | Exit 5 (or 8 mid-run), `vm new` says the address "is still held by connected client …" | A VM removed minutes ago still counts as connected there; only time clears it (about 10 minutes). Re-run the same `vm new` once `gw clients ls` no longer lists the MAC: it continues |

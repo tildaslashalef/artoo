@@ -1034,13 +1034,8 @@ pub fn runChecks(ctx: *Context, c: *pve.Client, v: vms.Vm, cfg: Value, no_dns: b
     if (address == null or !running) {
         try out.append(a, .{ .name = "SSH key login", .status = .not_checked, .detail = if (address == null) "no static address" else "" });
     } else {
-        const runner = ctx.test_hooks.runner orelse proc.Runner{};
-        const argv = try known_hosts.sshArgv(ctx, v.name, address.?, true, known_hosts.wantsJump(pve.str(cfg, "tags") orelse ""), &.{"true"});
-        const r = runner.run(ctx.io, a, argv, null) catch |err| switch (err) {
-            error.OutOfMemory, error.Canceled => |e| return e,
-            else => proc.Result{ .code = null, .stdout = "", .stderr = "ssh could not run" },
-        };
-        try out.append(a, .{ .name = "SSH key login", .status = if (r.code == 0) .ok else .failed, .detail = if (r.code == 0) try std.fmt.allocPrint(a, "{s}@{s}", .{ user, address.? }) else try k.clean(ctx, firstLine(r.stderr)) });
+        const refused = try loginRefusal(ctx, v.name, address.?, pve.str(cfg, "tags") orelse "");
+        try out.append(a, .{ .name = "SSH key login", .status = if (refused == null) .ok else .failed, .detail = refused orelse try std.fmt.allocPrint(a, "{s}@{s}", .{ user, address.? }) });
     }
     // UniFi: the client record always, DNS unless --no-dns.
     var u_or: ?unifi.Client = unifi.Client.open(ctx) catch |err| switch (err) {
@@ -1070,6 +1065,23 @@ pub fn runChecks(ctx: *Context, c: *pve.Client, v: vms.Vm, cfg: Value, no_dns: b
         try out.append(a, try dnsAnswer(ctx, try ip4Text(a, (try gateway(ctx)).address), fqdn, address));
     }
     return out.items;
+}
+
+/// Null when this machine's key logs in to the guest over a new SSH
+/// connection; else what ssh said.
+pub fn loginRefusal(ctx: *Context, name: []const u8, address: []const u8, tags: []const u8) !?[]const u8 {
+    const runner = ctx.test_hooks.runner orelse proc.Runner{};
+    const plain = try known_hosts.sshArgv(ctx, name, address, true, known_hosts.wantsJump(tags), &.{"true"});
+    // Not over a session shared by the user's ssh config (ControlMaster):
+    // it would answer for a guest that refuses new logins.
+    const argv = try std.mem.concat(ctx.arena, []const u8, &.{ plain[0..1], &.{ "-o", "ControlPath=none" }, plain[1..] });
+    const r = runner.run(ctx.io, ctx.arena, argv, null) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        else => return "ssh could not run",
+    };
+    if (r.code == 0) return null;
+    const why = try k.clean(ctx, firstLine(r.stderr));
+    return if (why.len > 0) why else "ssh failed without a message";
 }
 
 /// Alloy enrolled and running when a watchdog exists.
@@ -2084,10 +2096,9 @@ test "vm new: address from the pool, clone, cloud-init config, waits, pinned hos
     const home = g.h.env.get("HOME").?;
     var fake: FakeRunner = .{ .arena = a };
     try fake.expect(&.{
-        "/usr/bin/ssh",              "-i",                   try std.fmt.allocPrint(a, "{s}/.ssh/id_ed25519", .{home}), "-o",                                                                            "IdentitiesOnly=yes",
-        "-o",                        "HostKeyAlias=test-01", "-o",                                                      try std.fmt.allocPrint(a, "UserKnownHostsFile={s}/.artoo/known_hosts", .{home}), "-o",
-        "StrictHostKeyChecking=yes", "-o",                   "BatchMode=yes",                                           "-o",                                                                            "ConnectTimeout=10",
-        "artoo@192.168.1.204",       "--",                   "true",
+        "/usr/bin/ssh",  "-o",                   "ControlPath=none",  "-i",                                                                            try std.fmt.allocPrint(a, "{s}/.ssh/id_ed25519", .{home}), "-o",                        "IdentitiesOnly=yes",
+        "-o",            "HostKeyAlias=test-01", "-o",                try std.fmt.allocPrint(a, "UserKnownHostsFile={s}/.artoo/known_hosts", .{home}), "-o",                                                      "StrictHostKeyChecking=yes", "-o",
+        "BatchMode=yes", "-o",                   "ConnectTimeout=10", "artoo@192.168.1.204",                                                           "--",                                                      "true",
     }, null, .{});
     g.h.hooks.runner = fake.runner();
     const root = cli.group("artoo", "t", &.{@import("vm.zig").group});

@@ -136,6 +136,7 @@ artoo vm ssh VM [-- CMD…]             exec ssh <user>@<address> (convenience)
 artoo vm ssh-config [--repin VM]      write ~/.artoo/ssh_config: strict plain ssh/scp/rsync; re-pin a changed host key (§9.10)
 artoo vm cp SRC DST [-r] [--force]    copy as <user> to, from or between guests, SHA-256 checked (§9.10)
 artoo vm password VM [--show|--reset] copy the guest user's password to the clipboard; --show prints it (TTY only, §7); --reset sets a new one (§9.17)
+artoo vm keys rm KEY VM|--all         take one SSH key off guests and revoke it in their sshd (§9.20; typed confirmation)
 artoo vm fence VM [--off]             Proxmox NIC firewall around a guest (§9.11)
 
 artoo backup status | ls [VM] | add VM… | rm VM…
@@ -439,7 +440,9 @@ with its default:
   `guests.ssh_public_key`. Each file holds one OpenSSH public key line; a
   private key is refused without echoing it. The `vm new` plan lists them
   by comment ("more SSH keys"); `doctor` checks they are readable.
-  Existing guests are unchanged (cloud-init applies keys once).
+  Existing guests are unchanged (cloud-init applies keys once);
+  `vm verify` warns about a key on a guest that is not listed here, and
+  `vm keys rm` takes one off (§9.20).
 
 `config show` prints an empty value as `--`.
 
@@ -2527,6 +2530,69 @@ their storages, and adds guests to the pool and takes them out. While
   /access/permissions?path=/pool/P`; without it a warning: `backup
   add|rm` and a continued `vm new`'s join are refused, while a new
   guest still joins through the clone).
+
+### 9.20 SSH keys on existing guests (`vm keys rm`)
+
+`vm new` installs the configured public keys once (§9.3). After that the
+guest user's `~/.ssh/authorized_keys` says who logs in; `vm verify`
+compares it with the config (§9.4). Deleting a line is not enough to
+retire a key: Proxmox keeps its own copy (`sshkeys`), and when
+cloud-init starts over as a new instance (a changed name, user or network
+setting) it adds every key of that copy the file lacks, and removes
+none. So a removed key is also revoked in the guest's sshd.
+
+**`vm keys rm KEY VM|--all`**, on the mutation pipeline (§8.2),
+destructive: the typed target is the VM's name, or `every-guest` with
+`--all`.
+
+- **KEY** is a fingerprint (`SHA256:…`, as `vm verify` and `ssh-keygen -l`
+  print it), a `.pub` file, or a comment exactly one key has (two keys:
+  refused, naming both fingerprints). Fingerprints and comments are
+  looked up among the keys and revocations of the guests read, Proxmox's
+  copies and the config. Keys are compared by key material.
+- **Guests:** one, or with `--all` every artoo guest, the edge, the
+  router and the watchdog included. Left out, each named with its reason
+  (one guest: refused): stopped, the agent not answering, no static
+  address, keys not readable, an sshd that takes `RevokedKeys` from a
+  file of its own, or one that does not accept this machine's login now,
+  since the check afterwards would say nothing.
+- **Refused:** the key this machine logs in with
+  (`guests.ssh_public_key`); a key without which no working key is left
+  on a guest.
+- **Plan:** per guest, whether the key is removed and revoked or, where
+  `authorized_keys` does not hold it, only revoked. Notes: the
+  `guests.extra_ssh_keys` file that still lists it, the guests whose
+  Proxmox copy holds it, those already done, those skipped. Impact:
+  `RevokedKeys` applies to the whole sshd, so to every user of the guest;
+  open sessions stay open.
+- **Send,** one guest after another, one script as root through the agent:
+  1. `/etc/ssh/artoo-revoked-keys` (root, 0644; one `TYPE KEY` a line)
+     written beside itself with the key added, and moved into place;
+  2. `/etc/ssh/sshd_config.d/10-artoo-revoked.conf` with `RevokedKeys`,
+     only once that file exists: without it sshd refuses every key, and
+     `sshd -t` does not notice;
+  3. `sshd -G` names artoo's list and `sshd -t` passes, else a drop-in
+     written by this run is removed again and the run stops;
+  4. a running `ssh.service` reloaded;
+  5. as the guest user, the key's lines taken out of `authorized_keys`,
+     the old file kept as `authorized_keys.bak-TIME`; never when no other
+     line would be left.
+
+  Then this machine logs in over a new connection (four tries, a second
+  apart). The first guest that fails ends the run (exit 8), naming the
+  guests not touched and, for a refused login, the two `qm guest exec`
+  commands that take the drop-in away; an unanswered agent is exit 7.
+- **Verify:** a fresh read of every guest: the key not in the file, on
+  the list, the list in force.
+
+Running it again is safe: a guest already done is only named. There is no
+command to take a revocation back; the plan says how to do it by hand.
+Not covered: root's and other users' own `authorized_keys` (a revoked key
+listed there is refused all the same), the Proxmox host and the gateway.
+
+**Testing.** Offline: parsing (options, comments, a user file that imitates
+the read's own output), every refusal, the stop at a refused login, and
+both guest scripts run by `sh` against stand-ins for sshd and systemctl.
 
 ## 10. UniFi
 
