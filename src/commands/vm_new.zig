@@ -493,7 +493,7 @@ const NewOp = struct {
         var notes: std.ArrayList([]const u8) = .empty;
         if (op.existing != null) try notes.append(a, "Continuing an interrupted 'vm new': finished steps are skipped.");
         if (op.no_dns) try notes.append(a, "--no-dns: no DNS record; reach the guest by address.");
-        if (watch.unwatched(op.tags)) try notes.append(a, "--no-watch: not enrolled with the watchdog (tag " ++ watch.no_watch_tag ++ "): no metrics, journal or alerts; 'watch enroll --all' skips it.");
+        if (watch.unwatched(op.tags)) try notes.append(a, "--no-watch: not enrolled with the watchdog (tag " ++ watch.no_watch_tag ++ "): no metrics from inside it, no journal, no alerts; 'watch enroll --all' skips it. Proxmox's own export still sends its CPU, memory, disk and network.");
         if (op.no_backup and op.existing == null) if (try backup.configured(ctx)) |pool_id| try notes.append(a, try std.fmt.allocPrint(a, "{s}: not backed up, left out of pool {s} (tag {s}); 'artoo backup add {s}' adds it later.", .{ op.no_backup_why, pool_id, backup.no_backup_tag, op.name }));
         try notes.append(a, "Cloud-init installs packages on first boot; the workflow waits for it (several minutes), then reboots the guest once if the updates ask for it.");
         try notes.append(a, "Steps run in order and stop at the first failure; nothing is undone automatically. Re-running continues.");
@@ -781,7 +781,8 @@ pub const new = struct {
         \\
         \\Re-running the same command continues an interrupted run.
         \\--no-watch keeps a short-lived test guest out of the watchdog: no
-        \\metrics, no logs, no alerts.
+        \\metrics from inside it, no logs, no alerts. Proxmox still reports its
+        \\CPU, memory, disk and network there.
     ;
     pub const positionals = [_]cli.Positional{.{ .name = "NAME", .complete = .guest_name, .help = "Guest name (default: a free curated name)", .required = false }};
     pub const flags = [_]cli.Flag{

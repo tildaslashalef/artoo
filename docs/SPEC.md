@@ -1537,7 +1537,9 @@ logs are lost with the VM; `vm new --role watch` leaves it out of
     enroll it later);
   - `vm verify` and `watch status` show it as not checked instead of
     failed;
-  - `vm rm` still looks for its series and finds none.
+  - Proxmox's own export (below) has no setting per VM, so it still sends
+    the guest's CPU, memory, disk and network under its name: `vm rm`
+    deletes those series, `vm rename` the old name's (§9.18).
 
   Refused with `--role watch`.
 - **Fleet signals as metrics** (small systemd timers writing Prometheus
@@ -2409,9 +2411,12 @@ under either name, so a stopped run continues.
 
   A wait that runs out, or any failure between the re-enrollment and the
   delete, stops with exit 8 naming `artoo watch forget OLD`; a re-run
-  finishes it. Skipped,
-  with the reason, for a `no-watch` guest, one never enrolled (no label,
-  series or probe naming it), and without a `role-watch` VM. A stopped or
+  finishes it. A `no-watch` guest is not enrolled (step 2 is left out),
+  but the series Proxmox's own export sent under OLD are deleted the same
+  way; with the watchdog stopped or not answering its step is skipped,
+  naming `artoo watch forget OLD`. Skipped, with the reason, for a guest
+  the watchdog has nothing of (no label, series or probe naming it), and
+  without a `role-watch` VM. For any other guest, a stopped or
   unreachable watchdog leaves the step pending (a plan note, the other
   steps run, exit 8 with the re-run), never silently skipped; the
   guest's label, still OLD, is the trace. Plan notes: alerts active for

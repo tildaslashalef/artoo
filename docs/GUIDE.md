@@ -196,7 +196,7 @@ artoo vm new -n                          # plan; picks a free curated name
 artoo vm new naboo --role web -n         # your name; the role shows in 'vm ls'
 artoo vm new naboo --size medium -y      # waits for cloud-init (minutes)
 artoo vm new hoth --ip 192.168.1.230 --no-dns -y
-artoo vm new hoth --no-watch -y          # a test guest: no metrics, logs or alerts; 'vm rm hoth' after the test
+artoo vm new hoth --no-watch -y          # a test guest: nothing from inside it, no logs or alerts; 'vm rm hoth' after the test
 artoo vm verify naboo                    # read-only checks; exit 8 on any failure
 artoo vm verify --all [--full]           # every guest; --full: every check
 artoo vm ssh naboo [-- CMD]              # host key pinned through the guest agent

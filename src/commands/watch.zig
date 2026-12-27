@@ -705,18 +705,30 @@ const alloy_config = "/etc/alloy/artoo.alloy";
 /// Re-render the watchdog's own Alloy configuration (its probes, from the
 /// edge's current routes) as `watch setup` renders it, and restart Alloy
 /// when it changed — only that file, nothing else of `watch setup`.
-/// False when it was current (or there is no edge to probe through).
-pub fn refreshProbes(ctx: *Context, c: *pve.Client, w: vms.Vm) !bool {
-    if (try tagged(c, edge.role) == null) return false;
+/// A watchdog `watch setup` has not reached yet is left to it.
+pub fn refreshProbes(ctx: *Context, c: *pve.Client, w: vms.Vm) !Refresh {
+    if (try tagged(c, edge.role) == null) return .current;
     const managed = try managedFiles(ctx, w, try lab(ctx, c, true));
     const f = for (managed) |m| {
         if (std.mem.eql(u8, m.path, alloy_config)) break m;
-    } else return false;
+    } else return .current;
     const r = try agent.sh(c, w.vmid, "sha256sum " ++ alloy_config ++ " 2>/dev/null | cut -d' ' -f1", 60_000);
-    if (std.mem.eql(u8, std.mem.trim(u8, r.out, " \r\n"), try files.sha256Hex(ctx.arena, f.content))) return false;
+    const have = std.mem.trim(u8, r.out, " \r\n");
+    if (have.len == 0) return .not_set_up;
+    if (std.mem.eql(u8, have, try files.sha256Hex(ctx.arena, f.content))) return .current;
     try edge.writeFile(c, w.vmid, f);
     try edge.run(c, w.vmid, "restarting alloy", "systemctl restart alloy", step_timeout_ms);
-    return true;
+    return .written;
+}
+
+/// What `refreshProbes` found: `current` also without an edge to probe
+/// through.
+pub const Refresh = enum { written, current, not_set_up };
+
+/// The VM tagged `role-watch` in a list already read.
+pub fn inList(list: []const vms.Vm) ?vms.Vm {
+    for (list) |v| if (!v.template and roleOf(v.tags) == .watch) return v;
+    return null;
 }
 
 /// `vm new`'s step: enroll a fresh guest when a watchdog exists. Null when
