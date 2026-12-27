@@ -88,6 +88,18 @@ pub fn writeFile(c: *pve.Client, vmid: u32, f: files.File) !void {
     if (!r.ok()) return ctx.fail(error.Partial, "writing {s} failed: {s}", .{ f.path, try k.clean(ctx, firstLine(r.err)) });
 }
 
+/// `writeFile`, then `then` in the same guest script: once the request is
+/// out, a lost connection cannot leave the file in place without it.
+pub fn writeFileThen(c: *pve.Client, vmid: u32, f: files.File, comptime then: []const u8, timeout_ms: u64) !void {
+    const ctx = c.ctx;
+    if (f.content.len > files.part_bytes) {
+        try writeFile(c, vmid, f);
+        return run(c, vmid, then, then, timeout_ms);
+    }
+    const r = try agent.exec(c, vmid, &.{ "sh", "-c", files.write_file ++ then ++ "\n", "sh", f.path, f.mode, f.owner }, try b64Of(ctx.arena, f.content), timeout_ms);
+    if (!r.ok()) return ctx.fail(error.Partial, "writing {s} or '{s}' failed: {s}", .{ f.path, then, try k.clean(ctx, firstLine(r.err)) });
+}
+
 fn b64Of(a: std.mem.Allocator, bytes: []const u8) ![]const u8 {
     const enc = std.base64.standard.Encoder;
     const out = try a.alloc(u8, enc.calcSize(bytes.len));

@@ -1106,12 +1106,15 @@ probe (below) and the watchdog's probe (§9.9) use it.
   default); `--health-down` without `--health` is a usage error.
 - `svc rm NAME`: record, route, then the watchdog's probes; typed
   confirmation (`--confirm NAME`), as a gateway delete.
-- **The watchdog's probes** follow every route written or removed: its own
-  Alloy configuration is rendered from the edge's routes as `watch setup`
+- **The watchdog's probes** follow every `svc add|set|rm` that changes
+  something, a rerun that only adds the record included: its own Alloy
+  configuration is rendered from the edge's routes as `watch setup`
   renders it, that file alone, and Alloy restarted if it changed. It is
-  the last step: when it fails the service is done, and the run ends with
-  exit 8 naming `artoo watch setup`. A stopped watchdog is a plan note; one
-  not set up yet is left to `watch setup`; without one there is no step.
+  the last step, and runs even when closing a fence failed: when it fails
+  the service is done, and the run ends with exit 8 naming `artoo watch
+  setup`. A stopped watchdog, or several VMs tagged `role-watch`, is a plan
+  note; one not set up yet is left to `watch setup`; without one there is
+  no step.
 - `vm urls VM` (read-only; `vm ls` stays fast and shows only machine
   names): each service whose route points at the VM (name, port,
   `https://<name>.apps…/`) and the lab tunnel's public hosts that reach
@@ -2418,8 +2421,10 @@ under either name, so a stopped run continues.
   delete, stops with exit 8 naming `artoo watch forget OLD`; a re-run
   finishes it. A `no-watch` guest is not enrolled (step 2 is left out),
   but the series Proxmox's own export sent under OLD are deleted the same
-  way; with the watchdog stopped or not answering its step is skipped,
-  naming `artoo watch forget OLD`. Skipped, with the reason, for a guest
+  way; with the watchdog stopped, not answering or its series unreadable
+  the step is skipped, naming `artoo watch forget OLD`. One tagged after it
+  was enrolled (its Alloy still has a label) keeps its series, and the plan
+  says to take the tag off and enroll it. Skipped, with the reason, for a guest
   the watchdog has nothing of (no label, series or probe naming it), and
   without a `role-watch` VM. For any other guest, a stopped or
   unreachable watchdog leaves the step pending (a plan note, the other

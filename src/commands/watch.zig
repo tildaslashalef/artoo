@@ -716,8 +716,7 @@ pub fn refreshProbes(ctx: *Context, c: *pve.Client, w: vms.Vm) !Refresh {
     const have = std.mem.trim(u8, r.out, " \r\n");
     if (have.len == 0) return .not_set_up;
     if (std.mem.eql(u8, have, try files.sha256Hex(ctx.arena, f.content))) return .current;
-    try edge.writeFile(c, w.vmid, f);
-    try edge.run(c, w.vmid, "restarting alloy", "systemctl restart alloy", step_timeout_ms);
+    try edge.writeFileThen(c, w.vmid, f, "systemctl restart alloy", step_timeout_ms);
     return .written;
 }
 
@@ -725,10 +724,18 @@ pub fn refreshProbes(ctx: *Context, c: *pve.Client, w: vms.Vm) !Refresh {
 /// through.
 pub const Refresh = enum { written, current, not_set_up };
 
-/// The VM tagged `role-watch` in a list already read.
-pub fn inList(list: []const vms.Vm) ?vms.Vm {
-    for (list) |v| if (!v.template and roleOf(v.tags) == .watch) return v;
-    return null;
+/// The watchdog in a list already read: the VM when it runs, else a note
+/// saying why it cannot follow a change; neither without a watchdog.
+pub fn inList(a: std.mem.Allocator, list: []const vms.Vm) !struct { vm: ?vms.Vm = null, note: ?[]const u8 = null } {
+    var found: ?vms.Vm = null;
+    for (list) |v| {
+        if (v.template or roleOf(v.tags) != .watch) continue;
+        if (found) |f| return .{ .note = try std.fmt.allocPrint(a, "Several VMs carry role-watch ({s}, {s}), so no probes change; keep one, then run 'artoo watch setup'.", .{ f.name, v.name }) };
+        found = v;
+    }
+    const v = found orelse return .{};
+    if (v.running()) return .{ .vm = v };
+    return .{ .note = try std.fmt.allocPrint(a, "The watchdog {s} is {s} and keeps its old probes; run 'artoo watch setup' once it runs.", .{ v.name, v.status }) };
 }
 
 /// `vm new`'s step: enroll a fresh guest when a watchdog exists. Null when

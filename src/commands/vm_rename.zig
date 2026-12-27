@@ -438,17 +438,33 @@ const RenameOp = struct {
         var old_series: usize = 0;
         var probes_old = false;
         const unwatched = watch.unwatched(v.tags);
-        if (try watch.findWatchVm(op.c)) |w| {
+        if (unwatched) {
+            // Only Proxmox's series can be there: nothing worth failing for.
+            label = try watch.guestLabel(op.c, v);
+            if (label.len > 0) {
+                watch_skip = try std.fmt.allocPrint(ctx.arena, "tagged no-watch, but its Alloy still reports as {s}: take the tag off and run 'artoo watch enroll {s}'", .{ try k.clean(ctx, label), op.new });
+            } else if (op.unwatchedSeries()) |s| {
+                watch_vm = s.w;
+                watch_ready = s.w != null;
+                old_series = s.old_series;
+                probes_old = s.probes_old;
+                if (s.w == null) {
+                    watch_skip = "no VM tagged role-watch";
+                } else if (old_series == 0 and !probes_old) watch_skip = "tagged no-watch";
+            } else |err| {
+                if (err == error.OutOfMemory or err == error.Canceled) return err;
+                watch_skip = try std.fmt.allocPrint(ctx.arena, "tagged no-watch, and the watchdog was not read ({s}): 'artoo watch forget {s}' later deletes what Proxmox sent it", .{ ctx.diag orelse @errorName(err), op.old });
+                ctx.diag = null;
+            }
+        } else if (try watch.findWatchVm(op.c)) |w| {
             watch_vm = w;
-            if (!unwatched) label = try watch.guestLabel(op.c, v);
+            label = try watch.guestLabel(op.c, v);
             watch_ready = w.running() and try agent.ping(op.c, w.vmid);
             if (watch_ready) {
                 old_series = try watch.hostSeries(op.c, w, op.old);
                 probes_old = try watch.probesName(op.c, w, op.old);
             }
-            if (unwatched and !watch_ready) {
-                watch_skip = try std.fmt.allocPrint(ctx.arena, "tagged no-watch, and {s} is {s}: 'artoo watch forget {s}' later deletes what Proxmox sent it", .{ w.name, if (w.running()) "not answering" else w.status, op.old });
-            } else if (label.len == 0 and old_series == 0 and !probes_old) watch_skip = if (unwatched) "tagged no-watch" else "never enrolled";
+            if (label.len == 0 and old_series == 0 and !probes_old) watch_skip = "never enrolled";
         } else watch_skip = "no VM tagged role-watch";
 
         if (continuation and op.check_trace) {
@@ -499,6 +515,15 @@ const RenameOp = struct {
             .keys_want = keys_want,
             .keys_note = keys_note,
         };
+    }
+
+    /// What Proxmox's own export left on the watchdog under OLD.
+    fn unwatchedSeries(op: *RenameOp) !struct { w: ?vms.Vm = null, old_series: usize = 0, probes_old: bool = false } {
+        const w = try watch.findWatchVm(op.c) orelse return .{};
+        const ctx = op.c.ctx;
+        if (!w.running()) return ctx.fail(error.Refused, "{s} is {s}", .{ w.name, w.status });
+        if (!try agent.ping(op.c, w.vmid)) return ctx.fail(error.Refused, "{s} is not answering", .{w.name});
+        return .{ .w = w, .old_series = try watch.hostSeries(op.c, w, op.old), .probes_old = try watch.probesName(op.c, w, op.old) };
     }
 
     const TailnetView = struct { own: ?tn.Device = null, taken: ?tn.Device = null };
@@ -1858,11 +1883,18 @@ test "vm rename: no samples from NEW within the wait keeps OLD's series and name
 const list_nw_old = "{\"data\":[{\"vmid\":201,\"name\":\"naboo\",\"status\":\"running\",\"tags\":\"artoo;no-watch\"},{\"vmid\":205,\"name\":\"scarif\",\"status\":\"running\",\"tags\":\"artoo;role-watch\"}]}";
 const list_nw_new = "{\"data\":[{\"vmid\":201,\"name\":\"hoth\",\"status\":\"running\",\"tags\":\"artoo;no-watch\"},{\"vmid\":205,\"name\":\"scarif\",\"status\":\"running\",\"tags\":\"artoo;role-watch\"}]}";
 
-/// The watchdog's part of a read for a no-watch guest: no Alloy label.
-fn unwatchedReads(a: std.mem.Allocator, out: *std.ArrayList(R), old_series: usize) !void {
+/// The watchdog's part of a read for a no-watch guest: no Alloy label
+/// (read first), then what Proxmox sent under OLD.
+fn unwatchedReads(a: std.mem.Allocator, list: []const u8, users: []const u8, records: []const u8, host: []const u8, site: bool, out: *std.ArrayList(R), old_series: ?usize) !void {
+    const reads = try renameReads(a, list, users, records, host, site);
+    try out.appendSlice(a, reads[0 .. reads.len - 1]);
+    try out.appendSlice(a, &try onVm(a, 201, ""));
+    try out.append(a, reads[reads.len - 1]);
     try out.append(a, rt("qemu/205/agent/ping", "{\"data\":{\"result\":{}}}"));
-    try out.appendSlice(a, &try onVm(a, 205, series(old_series)));
-    try out.appendSlice(a, &try onVm(a, 205, ""));
+    if (old_series) |n| {
+        try out.appendSlice(a, &try onVm(a, 205, series(n)));
+        try out.appendSlice(a, &try onVm(a, 205, ""));
+    } else try out.appendSlice(a, &try onVm(a, 205, "not json"));
 }
 
 test "vm rename: a no-watch guest is not enrolled, but the series Proxmox sent under OLD are deleted" {
@@ -1870,8 +1902,7 @@ test "vm rename: a no-watch guest is not enrolled, but the series Proxmox sent u
     defer arena.deinit();
     const a = arena.allocator();
     var routes: std.ArrayList(R) = .empty;
-    try routes.appendSlice(a, try renameReads(a, list_nw_old, users_old, dns_old_body, "naboo", true));
-    try unwatchedReads(a, &routes, 3);
+    try unwatchedReads(a, list_nw_old, users_old, dns_old_body, "naboo", true, &routes, 3);
     try routes.appendSlice(a, &.{
         rt("PUT /api2/json/nodes/pve/qemu/201/config", "{\"data\":null}"),
         rt("POST /v1/sites/S1/dns/policies", "{}"),
@@ -1886,8 +1917,7 @@ test "vm rename: a no-watch guest is not enrolled, but the series Proxmox sent u
         rt("PUT /proxy/network/api/s/default/rest/user/U1", users_new),
         rt("DELETE /v1/sites/S1/dns/policies/R1", ""),
     });
-    try routes.appendSlice(a, try renameReads(a, list_nw_new, users_new, dns_new_body, "hoth", false));
-    try unwatchedReads(a, &routes, 0);
+    try unwatchedReads(a, list_nw_new, users_new, dns_new_body, "hoth", false, &routes, 0);
     var g: testkit.Gateway = undefined;
     try g.initRoutes(routes.items);
     defer g.deinit();
@@ -1913,8 +1943,7 @@ test "vm rename: a no-watch guest without series skips the watchdog step; a stop
     const a = arena.allocator();
     {
         var routes: std.ArrayList(R) = .empty;
-        try routes.appendSlice(a, try renameReads(a, list_nw_old, users_old, dns_old_body, "naboo", true));
-        try unwatchedReads(a, &routes, 0);
+        try unwatchedReads(a, list_nw_old, users_old, dns_old_body, "naboo", true, &routes, 0);
         var g: testkit.Gateway = undefined;
         try g.initRoutes(routes.items);
         defer g.deinit();
@@ -1927,10 +1956,36 @@ test "vm rename: a no-watch guest without series skips the watchdog step; a stop
         // Its watchdog is stopped: nothing to wait for, only named.
         const stopped = try std.mem.replaceOwned(u8, a, list_nw_old, "\"scarif\",\"status\":\"running\"", "\"scarif\",\"status\":\"stopped\"");
         var g: testkit.Gateway = undefined;
-        try g.initRoutes(try renameReads(a, stopped, users_old, dns_old_body, "naboo", true));
+        var routes: std.ArrayList(R) = .empty;
+        try unwatchedReads(a, stopped, users_old, dns_old_body, "naboo", true, &routes, 0);
+        // Neither asked for its agent nor for series.
+        try g.initRoutes(routes.items[0 .. routes.items.len - 5]);
         defer g.deinit();
         try testing.expectEqual(Exit.ok, g.h.run(&root, "vm rename naboo hoth -n"));
-        try testing.expect(std.mem.find(u8, g.h.stdout(), "scarif is stopped: 'artoo watch forget naboo' later") != null);
+        try testing.expect(std.mem.find(u8, g.h.stdout(), "the watchdog was not read (scarif is stopped): 'artoo watch forget naboo' later") != null);
+    }
+    {
+        // Its metrics store answers nonsense: the rename goes on without it.
+        var routes: std.ArrayList(R) = .empty;
+        try unwatchedReads(a, list_nw_old, users_old, dns_old_body, "naboo", true, &routes, null);
+        var g: testkit.Gateway = undefined;
+        try g.initRoutes(routes.items);
+        defer g.deinit();
+        try testing.expectEqual(Exit.ok, g.h.run(&root, "vm rename naboo hoth -n"));
+        try testing.expect(std.mem.find(u8, g.h.stdout(), "the watchdog was not read (VictoriaMetrics on scarif sent an unexpected series answer)") != null);
+    }
+    {
+        // Tagged after it was enrolled: OLD's series are its own, kept.
+        const reads = try renameReads(a, list_nw_old, users_old, dns_old_body, "naboo", true);
+        var routes: std.ArrayList(R) = .empty;
+        try routes.appendSlice(a, reads[0 .. reads.len - 1]);
+        try routes.appendSlice(a, &try onVm(a, 201, "naboo"));
+        var g: testkit.Gateway = undefined;
+        try g.initRoutes(routes.items);
+        defer g.deinit();
+        try testing.expectEqual(Exit.ok, g.h.run(&root, "vm rename naboo hoth -n"));
+        try testing.expect(std.mem.find(u8, g.h.stdout(), "its Alloy still reports as naboo: take the tag off and run 'artoo watch enroll hoth'") != null);
+        try testing.expectEqual(@as(usize, 0), writesTo(&g, "qemu/205"));
     }
     {
         const stopped_old = "{\"data\":[{\"vmid\":201,\"name\":\"naboo\",\"status\":\"running\",\"tags\":\"artoo\"},{\"vmid\":205,\"name\":\"scarif\",\"status\":\"stopped\",\"tags\":\"artoo;role-watch\"}]}";
