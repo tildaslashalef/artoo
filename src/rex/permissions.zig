@@ -52,7 +52,8 @@ pub fn reason(a: Allocator, fence: Fence, keys: []const []const u8) ![]const u8 
 }
 
 /// Shell lines that set `keys` to the names of the private keys in the
-/// `.ssh` of the home `$h`, one per line; run as the guest user.
+/// `.ssh` of the home `$h`, one per line. A file that cannot be read is
+/// not named.
 pub const keys_script =
     \\keys=
     \\for f in "$h"/.ssh/*; do

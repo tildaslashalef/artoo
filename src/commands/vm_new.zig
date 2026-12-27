@@ -1294,14 +1294,20 @@ fn asksPassword(r: agent.Result) bool {
     return !r.ok() and (std.mem.find(u8, r.err, "password is required") != null or std.mem.find(u8, r.err, "interactive authentication is required") != null);
 }
 
+/// Prints the names of the private keys in `user`'s `~/.ssh`. Run as root:
+/// passwordless sudo reads a key the user cannot, so a scan as the user
+/// would miss it. Only names are printed, never content.
+fn keyNamesScript(a: std.mem.Allocator, user: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(a, "h=$(getent passwd {s} | cut -d: -f6); [ -d \"$h\" ] || {{ echo 'no home for the guest user' >&2; exit 1; }}\n{s}\nprintf %s \"$keys\"", .{ user, permissions.keys_script });
+}
+
 /// The sudo row of a guest tagged `sudo-agent`: `r` is `sudo -n`'s answer.
 /// The guest user's private keys are read only when sudo needs no password.
 fn declaredSudo(ctx: *Context, c: *pve.Client, vmid: u32, user: []const u8, r: agent.Result, fence: permissions.Fence) !Check {
     const a = ctx.arena;
     var keys: std.ArrayList([]const u8) = .empty;
     if (r.ok()) {
-        const script = try rex_guest.asUser(a, user, "h=$HOME\n" ++ permissions.keys_script ++ "\nprintf %s \"$keys\"");
-        const read = agent.sh(c, vmid, script, 60_000) catch |err| switch (err) {
+        const read = agent.sh(c, vmid, try keyNamesScript(a, user), 60_000) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => |e| return e,
             else => {
                 defer ctx.diag = null;
@@ -1317,7 +1323,7 @@ fn declaredSudo(ctx: *Context, c: *pve.Client, vmid: u32, user: []const u8, r: a
 
 fn judgeDeclaredSudo(ctx: *Context, r: agent.Result, fence: permissions.Fence, keys: []const []const u8) !Check {
     if (asksPassword(r) and rootGroup(r.out) != null) return judgeSudo(ctx, r, "", "");
-    if (asksPassword(r)) return .{ .name = "", .status = .warning, .detail = "tagged " ++ sudo_tag ++ ", but asks for a password: no rule on the guest grants it" };
+    if (asksPassword(r)) return .{ .name = "", .status = .warning, .detail = "tagged " ++ sudo_tag ++ ", but sudo asks for a password" };
     if (!r.ok()) return .{ .name = "", .status = .failed, .detail = try k.clean(ctx, firstLine(r.err)) };
     if (permissions.kindOf(fence, keys) == .sandboxed) return .{ .name = "", .status = .ok, .detail = "no password, as tagged " ++ sudo_tag ++ " (sandboxed)" };
     return .{ .name = "", .status = .failed, .detail = try std.fmt.allocPrint(ctx.arena, "no password, tagged " ++ sudo_tag ++ ", but the guest is {s}", .{try permissions.reason(ctx.arena, fence, keys)}) };
@@ -1594,9 +1600,9 @@ pub const verify = struct {
         \\                tagged no-backup)
         \\  guest agent   cloud-init done; hostname and FQDN; the guest user's
         \\                shell, home and files; sudo asks for a password
-        \\                (or needs none on a sandboxed guest tagged
-        \\                sudo-agent); sshd allows no root or password
-        \\                login; terminfo and baseline tools; Tailscale
+        \\                and no group (lxd, docker, ...) gives root without
+        \\                one, or the guest is sandboxed and tagged
+        \\                sudo-agent; sshd allows no root or password login; terminfo and baseline tools; Tailscale
         \\                installed, and enrolled only as a tagged node
         \\                without routes or Tailscale SSH (on guests tagged
         \\                tailnet); security updates without automatic
@@ -1933,6 +1939,16 @@ test "sudo: a group that gives root without a password fails, tagged or not" {
     try testing.expectEqual(ui.style.Status.ok, declared.status);
 }
 
+test "keyNamesScript: ASCII, as root, over the user's home" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const s = try keyNamesScript(arena.allocator(), "naboo");
+    try testing.expect(std.mem.startsWith(u8, s, "h=$(getent passwd naboo | cut -d: -f6); [ -d \"$h\" ] ||"));
+    try testing.expect(std.mem.find(u8, s, "runuser") == null);
+    // The guest agent wedges on anything else.
+    for (s) |ch| try testing.expect(std.ascii.isAscii(ch));
+}
+
 test "sudo on a guest tagged sudo-agent: ok only when sandboxed" {
     var h = try @import("../testkit.zig").Harness.init();
     defer h.deinit();
@@ -1947,7 +1963,7 @@ test "sudo on a guest tagged sudo-agent: ok only when sandboxed" {
         .{ .r = free, .fence = .none, .status = .failed, .detail = "no password, tagged sudo-agent, but the guest is trusted-reach (not fenced)" },
         .{ .r = free, .fence = .holds, .keys = key, .status = .failed, .detail = "no password, tagged sudo-agent, but the guest is trusted-reach (fenced, but holds ~/.ssh/id_ed25519)" },
         .{ .r = free, .fence = .{ .broken = "drift" }, .status = .failed, .detail = "no password, tagged sudo-agent, but the guest is trusted-reach (tagged fenced, but the fence does not hold: drift)" },
-        .{ .r = asks, .fence = .holds, .status = .warning, .detail = "tagged sudo-agent, but asks for a password: no rule on the guest grants it" },
+        .{ .r = asks, .fence = .holds, .status = .warning, .detail = "tagged sudo-agent, but sudo asks for a password" },
         .{ .r = broken, .fence = .holds, .status = .failed, .detail = "sudo: /etc/sudoers.d/x:1:1: syntax error" },
     }) |case| {
         const ch = try judgeDeclaredSudo(&ctx, case.r, case.fence, case.keys);
